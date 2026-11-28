@@ -2007,6 +2007,9 @@ class CloudCli(unittest.TestCase):
         # Rows that name nobody are the same table, whatever else they carry.
         FakeCloud.api_keys = [{**row, "created_by": None, "mine": False} for row in plain]
         self.assertEqual(self.run_cli("cloud", "keys").stdout, old.stdout)
+        # And so are rows that are all the caller's own: there is nobody else to tell apart.
+        FakeCloud.api_keys = [{**row, "created_by": {"uid": "u1", "email": "a@b.c"}, "mine": True} for row in plain]
+        self.assertEqual(self.run_cli("cloud", "keys").stdout, old.stdout)
         FakeCloud.api_keys = [
             {**plain[0], "created_by": {"uid": "u1", "email": "a@b.c"}, "mine": True},
             {**plain[1], "created_by": {"uid": "u2", "email": "dana@example.com"}, "mine": False},

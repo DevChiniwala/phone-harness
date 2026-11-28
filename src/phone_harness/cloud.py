@@ -1829,10 +1829,10 @@ def _keys(args):
         print(json.dumps(keys, indent=2))
         return 0
     # In an organization the list can hold teammates' keys, so each row says
-    # whose it is. An API from before organizations names nobody, and the
-    # table is then what it always was.
+    # whose it is. Where every key is the caller's own, or the API names
+    # nobody, the table is what it always was.
     head, made_by = "", [""] * len(keys)
-    if any(k.get("created_by") for k in keys):
+    if any(k.get("created_by") and not k.get("mine") for k in keys):
         makers = [_key_maker(k) for k in keys]
         width = max(len("BY"), *map(len, makers))
         head, made_by = f"{'BY':<{width}} ", [f"{maker:<{width}} " for maker in makers]
