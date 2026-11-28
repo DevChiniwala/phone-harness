@@ -100,7 +100,9 @@ class FakeCloud(BaseHTTPRequestHandler):
                                   # `org` in /me, and X-Phone-Harness-Org means nothing to it
     invites = []                  # the invitations GET /orgs lists
     accepts = []                  # (invite id, raw body) of each POST /invites/{id}/accept
-    teams = True
+    teams = True                  # False: an API where teams are not available. Nobody acts in
+                                  # an organization but their own, /orgs lists only that one, and
+                                  # /me says nothing of organizations, as before there were any
     key_org = None                # set: the id of the organization an API key (pck_...) belongs to
     api_keys = []                 # what GET /me/keys lists
 
@@ -178,12 +180,12 @@ class FakeCloud(BaseHTTPRequestHandler):
             named = self.headers.get("X-Phone-Harness-Org")
             if named is None:
                 named = c.key_org if token.startswith("pck_") and c.key_org else c.orgs[0]["id"]
-            acting = next((o for o in c.orgs if o["id"] == named), None)
+            acting = next((o for o in c.orgs if o["id"] == named and (c.teams or o["personal"])), None)
             if acting is None:
                 return self._send(404, NO_SUCH_ORG)
             if (m, path) == ("GET", "/orgs"):
-                return self._send(200, {"organizations": c.orgs, "invites": c.invites,
-                                        "teams": c.teams})
+                return self._send(200, {"organizations": [o for o in c.orgs if c.teams or o["personal"]],
+                                        "invites": c.invites if c.teams else [], "teams": c.teams})
             if m == "POST" and path.startswith("/invites/") and path.endswith("/accept"):
                 c.accepts.append((path.split("/")[2], raw))
                 return self._accept(path.split("/")[2], token)
@@ -201,11 +203,11 @@ class FakeCloud(BaseHTTPRequestHandler):
                   "session_limit": 3, "profile": c.profile,
                   "unnamed": dict(UNNAMED),
                   "available": _fake_catalog(c)}
-            if acting:
+            if acting and c.teams:
                 # In somebody else's organization the account is that
                 # organization's; the email stays the caller's own.
                 me.update(org={k: acting[k] for k in ("id", "name", "role", "personal", "owner")},
-                          teams=c.teams, uid="u1" if acting["personal"] else "u-" + acting["id"][-4:])
+                          teams=True, uid="u1" if acting["personal"] else "u-" + acting["id"][-4:])
             return self._send(200, me)
         if (m, path) == ("GET", "/me/keys"):
             return self._send(200, c.api_keys)
@@ -1931,6 +1933,42 @@ class CloudCli(unittest.TestCase):
                                           "owner": {"email": "a@b.c", "name": None}})
         # and by its id when an API says neither a name nor an owner
         self.assertEqual(cloud._org_name({"id": dana["id"], "name": None, "personal": False}), dana["id"])
+
+    def test_where_teams_are_not_available_everything_is_as_it_was(self):
+        """An API that has organizations and has not opened them to
+        teammates: /me says nothing of one, and the caller's own is the only
+        one there is. Every command prints what it printed before
+        organizations, and `cloud orgs` shows the one."""
+        self.login()
+        commands = (["whoami"], ["whoami", "--json"], ["ls"], ["keys"], ["history"], [])
+        before = [(r.returncode, r.stdout, r.stderr) for r in (self.run_cli("cloud", *c) for c in commands)]
+        own, acme = self.team(org_row(0xa, "Acme", "admin"))
+        FakeCloud.teams = False
+        after = [(r.returncode, r.stdout, r.stderr) for r in (self.run_cli("cloud", *c) for c in commands)]
+        self.assertEqual(after, before)
+        listed = self.run_cli("cloud", "orgs")
+        self.assertEqual((listed.returncode, listed.stderr), (0, ""))
+        self.assertEqual(listed.stdout.splitlines(), [
+            "   NAME      ROLE   ID",
+            f"*  Personal  owner  {own['id']}"])
+        # an API key's organization is its account's own, and is marked as the one in use
+        FakeCloud.valid.add("pck_ci")
+        keyed = self.run_cli("cloud", "orgs", env={"PHONE_HARNESS_API_KEY": "pck_ci"})
+        self.assertEqual(keyed.stderr, "")
+        self.assertEqual(keyed.stdout, listed.stdout)
+        # an organization chosen earlier is not one this account is in any more, and says so
+        there = self.run_cli("cloud", "whoami", env={"PHONE_HARNESS_ORG": acme["id"]})
+        self.assertEqual(there.returncode, 1)
+        self.assertEqual(there.stderr.strip(),
+                         f"PHONE_HARNESS_ORG is {acme['id']!r}, and this account is in no organization with that "
+                         "id: `phone-harness cloud orgs` lists the ones it is in, so set PHONE_HARNESS_ORG to "
+                         "one of those or unset it.")
+        refused = self.run_cli("cloud", "orgs", "use", "Acme")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("'Acme' is not an organization this account is in.", refused.stderr)
+        # none of the ordinary commands named an organization
+        sent = [h.get("x-phone-harness-org") for p, h in self.api_requests() if p in ("/me", "/sessions", "/history")]
+        self.assertEqual({x for x in sent if x != acme["id"]}, {None})
 
     def test_telemetry_stays_linked_to_the_person_not_to_the_organization_they_act_in(self):
         """In somebody else's organization /me's uid is that organization's

@@ -2470,7 +2470,10 @@ def _org_in_use(orgs):
         return named if any(o["id"] == named for o in orgs) else None
     if os.environ.get("PHONE_HARNESS_API_KEY"):
         # A key belongs to one organization, and only the service knows which.
-        return (_me().get("org") or {}).get("id")
+        # Where it does not say, the key is its account's own.
+        said = (_me().get("org") or {}).get("id")
+        if said:
+            return said
     return next((o["id"] for o in orgs if o.get("personal")), None)
 
 
