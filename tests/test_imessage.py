@@ -1945,8 +1945,11 @@ class Docs(unittest.TestCase):
                 "was sent and nothing will be",
                 "Five failed sends in a row, of any reason, pause the phone",
                 # Which replies arrive, and when.
-                "a space, a vowel (a e i o u y, either case, with or without an accent) or a digit",
+                "only if its text holds a space, a Latin vowel (a e i o u y, either case, with or without an "
+                "accent) or a digit",
                 'a lone "Hmm" or "k", an emoji or a picture by itself never shows up',
+                "neither does text of any length in a language written without spaces, such as Chinese, "
+                "Japanese or Thai, unless it holds one of those",
                 "one missing short reply does not mean nobody answered",
                 "about 3 seconds after it reaches the phone", "allow a few seconds and read again",
                 "takes the phone's screen for a few seconds and leaves it on the Home Screen",
@@ -1969,6 +1972,23 @@ class Docs(unittest.TestCase):
         for reason in imessage.REASONS:
             self.assertIn(f"`{reason}`", section)
         self.assertNotIn('has `text` `""`', section)         # a message with no text does not arrive
+        self.assertNotIn("nearly every message", section)    # not in a language written without spaces
+
+    def test_wherever_the_arrival_rule_is_stated_the_vowel_is_a_latin_one(self):
+        """As measured on a phone: a word in another script holds no vowel that counts, and text in a
+        language written without spaces need hold no space either, whatever its length."""
+        stated = 0
+        for path in ("SKILL.md", "setup/api.md", "install.md", "src/phone_harness/helpers.py",
+                     "src/phone_harness/imessage.py", "src/phone_harness/cloud.py"):
+            text = " ".join((ROOT / path).read_text(encoding="utf-8").split())
+            if "vowel" not in text:
+                continue
+            stated += 1
+            self.assertEqual(set(re.findall(r"(\S+) vowel\b", text)), {"Latin"}, path)
+            self.assertIn("language written without spaces", text, path)
+            for language in ("Chinese", "Japanese", "Thai"):
+                self.assertIn(language, text, path)
+        self.assertEqual(stated, 4)
 
     def test_nothing_tells_anybody_to_build_a_shortcut(self):
         """Phone Harness puts the shortcuts and the automation on a phone."""
@@ -1996,6 +2016,9 @@ class Docs(unittest.TestCase):
                      "Only `delivered` was seen to arrive", "so never send it again to make sure",
                      "allow it 60 seconds", "the repeat answers `queued` or `sending`",
                      'the status route answers `"state": "not_enabled"` and the history is an empty list',
+                     "arrives only if its text holds a space, a Latin vowel or a digit",
+                     "neither does text of any length in a language written without spaces, such as Chinese, "
+                     "Japanese or Thai, unless it holds one of those",
                      "`unknown` may or may not have gone, so never send it again "
                      "blindly", "leaves it on the Home Screen, so do not drive that phone until it answers",
                      '`"wait_seconds":0` answers at once and leaves the conversation on screen',

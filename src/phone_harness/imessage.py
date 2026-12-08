@@ -25,9 +25,11 @@ send       one text to one phone number or email address. The answer is a
 messages   the phone's history, newest first: what went through the API, and
            what has arrived since setup. A reply is an inbound message. One
            with `own` true is this phone's own message coming back to it.
-           Not every message arrives: iOS reports one whose text holds a
-           space, a vowel or a digit. A phone that iMessage is not on for
-           has an empty history, and that is not an error.
+           Not every message arrives: iOS reports one only if its text
+           holds a space, a Latin vowel or a digit, which text in a language
+           written without spaces (Chinese, Japanese, Thai) may not, whatever
+           its length. A phone that iMessage is not on for has an empty
+           history, and that is not an error.
 status     whether iMessage is on for the phone, with its caps and its use.
            A phone it is not on for says so as its state, `not_enabled`.
 configure  where inbound messages are POSTed (the webhook).

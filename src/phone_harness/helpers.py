@@ -621,10 +621,11 @@ def list_imessages(limit=20, direction=None, since=None):
     from it, and what has arrived. A reply is a message with direction
     'inbound'; skip one whose `own` is true, the phone's own message coming
     back to it. A reply is recorded a few seconds after it reaches the phone,
-    and one with no space, vowel or digit in it (a lone 'k', an emoji) is
-    never recorded. `direction` is 'inbound' or 'outbound'; `since` is Unix
-    seconds, and only messages made after it are returned. Cloud iPhones
-    only."""
+    and only if it holds a space, a Latin vowel or a digit: never a lone 'k'
+    or an emoji, nor text of any length in a language written without spaces,
+    such as Chinese, Japanese or Thai, unless it holds one of those.
+    `direction` is 'inbound' or 'outbound'; `since` is Unix seconds, and only
+    messages made after it are returned. Cloud iPhones only."""
     from . import imessage
     return imessage.list_imessages(limit=limit, direction=direction, since=since)
 

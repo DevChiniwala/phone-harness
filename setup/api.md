@@ -111,10 +111,13 @@ for a phone are 1,000 sends a day, 30 a minute to one recipient, 25 new
 contacts a day and 10 an hour; the status route shows them and the use. In a
 list, an inbound message whose `own` is true is the phone's own message
 coming back, which a bot that answers replies should skip. An inbound message
-arrives when its text holds a space, a vowel or a digit, so a lone "k", an
-emoji or a picture by itself does not; it is in the list about 3 seconds
-after it reaches the phone. A signing secret for the webhook (`whsec_...`) is
-in the answer to the PUT that makes it, and is shown that once.
+arrives only if its text holds a space, a Latin vowel or a digit, so a lone
+"k", an emoji or a picture by itself does not, and neither does text of any
+length in a language written without spaces, such as Chinese, Japanese or
+Thai, unless it holds one of those. One that arrives is in the list about 3
+seconds after it reaches the phone. A signing secret for the webhook
+(`whsec_...`) is in the answer to the PUT that makes it, and is shown that
+once.
 
 A running session sends with the op, on the control URL or on
 `$API/sessions/SID/op`, and neither takes an `Idempotency-Key`:

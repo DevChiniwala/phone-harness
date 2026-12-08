@@ -496,10 +496,11 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   when the sender is in the phone's Contacts), `text`, `received_at` and
   `own`. `own` is true for the phone's own message coming back to it: skip
   those, or a bot answers itself. Not every message arrives. iOS reports one
-  whose text holds a space, a vowel (a e i o u y, either case, with or without
-  an accent) or a digit, which is nearly every message; a lone "Hmm" or "k",
-  an emoji or a picture by itself never shows up, and neither does a single
-  word in a script with none of those (Chinese or Japanese, for example). So
+  only if its text holds a space, a Latin vowel (a e i o u y, either
+  case, with or without an accent) or a digit; a lone "Hmm" or "k",
+  an emoji or a picture by itself never shows up, and neither does
+  text of any length in a language written without spaces, such as
+  Chinese, Japanese or Thai, unless it holds one of those. So
   one missing short reply does not mean nobody answered. A reply is recorded
   about 3 seconds after it reaches the phone: when polling for one, allow a
   few seconds and read again. `since=` takes Unix seconds and returns only
