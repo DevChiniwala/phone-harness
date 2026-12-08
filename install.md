@@ -92,6 +92,14 @@ That reaches the default phone. If it fails, use the sections below.
   ([setup/cloud.md](https://github.com/phone-harness/phone-harness/blob/main/setup/cloud.md)).
   Reservations are for iPhones only (with or without eSIM). Cloud Android
   emulators are on the $20 plan and are not reserved.
+- **iMessage from a cloud iPhone.** Phone Harness switches iMessage on for
+  a phone. Then `phone-harness cloud imessage setup DEVICE` pairs it, once,
+  and `phone-harness cloud imessage send DEVICE TO TEXT` sends one iMessage:
+  text only, one recipient, no SMS. `phone-harness cloud imessage list DEVICE`
+  reads what the phone sent and received, and `status` and `webhook` are
+  beside them. In a script the helpers are `send_imessage(to, text)` and
+  `list_imessages()`. Only a status of `delivered` is delivered. The rules
+  are **iMessage on a cloud iPhone** in the skill.
 
 No uv? `pip install phone-harness` works too. Upgrade that install with
 `pip install -U phone-harness` (what `phone-harness update` prints for it).
@@ -158,6 +166,11 @@ local check fails it also points at the cloud. Common ones:
   and went to sleep. `wake()` wakes it and the step can run again. A cloud
   iPhone is set up with no passcode, so there is nothing to type and nothing
   to ask the user for.
+- **Cloud iPhone — an iMessage is refused**: the message says why and what to
+  do. `imessage_not_enabled` is Phone Harness's to switch on;
+  `imessage_needs_setup` means run `phone-harness cloud imessage setup DEVICE`;
+  `phone-harness cloud imessage status DEVICE` shows a pause, the caps and
+  the use.
 - **Android — the tree is unavailable on some screen**: that screen never goes
   idle (something animates), so `uiautomator` refuses; read `screenshot()`
   instead or move to a screen that settles.

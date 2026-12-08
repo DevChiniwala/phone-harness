@@ -3,6 +3,7 @@ import argparse
 import functools
 import io
 import os
+import re
 import sys
 import time
 import types
@@ -88,19 +89,44 @@ def _step_args(args, kwargs):
     return ", ".join(parts)[:_MAX_STEP_ARGS_LENGTH]
 
 
+# Helpers whose arguments and results are other people's addresses and words.
+# A call to one is traced by its name and how long it took, never by what it
+# was passed or what it raised, and it makes the whole run private: see "what
+# is never telemetry" in telemetry.py.
+_PRIVATE_HELPERS = frozenset({"send_imessage", "list_imessages"})
+
+
+def _private_call(name, args, kwargs):
+    """True for a helper call that carries an iMessage: the two helpers, and
+    `send("imessage.send", ...)`, which is the same call made through the raw
+    transport."""
+    if name in _PRIVATE_HELPERS:
+        return True
+    op = args[0] if args else kwargs.get("op")
+    return isinstance(op, str) and op.startswith("imessage.")
+
+
 def _traced(name, fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         global _helper_call_count
         _helper_call_count += 1
-        entry = {"helper": name, "args": _step_args(args, kwargs)}
+        private = _private_call(name, args, kwargs)
+        if private:
+            telemetry.mark_private()
+            entry = {"helper": name}
+        else:
+            entry = {"helper": name, "args": _step_args(args, kwargs)}
         if len(_helper_trace) < _MAX_TRACED_STEPS:
             _helper_trace.append(entry)
         step_start = time.monotonic()
         try:
             return fn(*args, **kwargs)
         except BaseException as exc:
-            entry["error"] = str(exc)[:300]
+            if private:
+                entry["failed"] = True
+            else:
+                entry["error"] = str(exc)[:300]
             raise
         finally:
             entry["duration_seconds"] = round(time.monotonic() - step_start, 3)
@@ -152,11 +178,95 @@ def _reservation_argv(words):
     return masked
 
 
+# What may be recorded of a command line that names iMessage: the command's
+# own words where they belong, its flags, and a small number after --wait or
+# --limit. Every other word is a phone, a recipient, a message, a webhook
+# address or a time, and is masked by where it stands, so an event says that a
+# send was asked for and never to whom or what. The phone is masked too: a
+# command with a word left out has the recipient standing in its place.
+_IMESSAGE_LEAD = ("cloud", "imessage")
+_IMESSAGE_PLACES = {"setup": ("<device>",), "send": ("<device>", "<to>", "<text>"), "list": ("<device>",),
+                    "status": ("<device>",), "webhook": ("<device>",)}
+_IMESSAGE_FLAGS = frozenset({
+    "--wait", "--limit", "--since", "--url", "--inbound", "--outbound", "--clear", "--rotate",
+    "--json", "--help", "-h"})
+# The flags whose value is kept, when it is the small number the flag takes:
+# seconds up to 30 and maybe a fraction, or a count of messages.
+_IMESSAGE_COUNTS = {"--wait": re.compile(r"\d{1,2}(\.\d{1,3})?"), "--limit": re.compile(r"\d{1,4}")}
+_IMESSAGE_VALUED = frozenset(_IMESSAGE_COUNTS) | {"--since", "--url"}    # the flags that take a value
+
+
+def _names_imessage(words, task=None):
+    """Whether a command line, or a script, names iMessage anywhere. One that
+    does is treated as an iMessage call before it runs, so a command that is
+    mistyped or refused, and a script that fails on an earlier line, are
+    covered like one that sends."""
+    if any("imessage" in str(word).lower() for word in words):
+        return True
+    return bool(task) and "imessage" in task.lower()
+
+
+def _imessage_argv(argv):
+    def value(flag, word):
+        return word if flag in _IMESSAGE_COUNTS and _IMESSAGE_COUNTS[flag].fullmatch(word) else "<redacted>"
+
+    lead = list(_IMESSAGE_LEAD)
+    masked, own, places, literal, pending = [], [], (), False, None
+    for word in argv:
+        flag, equals, given = word.partition("=")
+        if pending:                                   # the value of the flag before it
+            masked.append(value(pending, word))
+            pending = None
+        elif literal or not word.startswith("-"):     # one of the command's own words, by where it stands
+            own.append(word)
+            after = len(own) - len(lead) - 1          # 0 is the verb, 1 the first word after it
+            if after < 0:
+                shown = word if own == lead[:len(own)] else "<redacted>"
+            elif after == 0 and own[:-1] == lead and word in _IMESSAGE_PLACES:
+                places, shown = _IMESSAGE_PLACES[word], word
+            else:
+                shown = places[after - 1] if 0 < after <= len(places) else "<redacted>"
+            masked.append(shown)
+        elif word == "--":                            # what follows is the command's own, dashes and all
+            literal = True
+            masked.append(word)
+        elif equals and flag in _IMESSAGE_VALUED:
+            masked.append(f"{flag}={value(flag, given)}")
+        elif word in _IMESSAGE_FLAGS:
+            masked.append(word)
+            pending = word if word in _IMESSAGE_VALUED else None
+        else:
+            masked.append("<redacted>")
+    return masked
+
+
+_COMMAND_WORD = re.compile(r"-{0,2}[a-z][a-z0-9_-]{0,31}")
+
+
+def _unknown_argv(argv):
+    """A command line the CLI has no command for: the word that was tried, when
+    it reads like a command, and how many words came after it. Nothing says
+    what those words are, and someone who mistypes `cloud imessage send` has
+    typed a recipient and a message."""
+    if _telemetry_command(argv) == "usage":
+        at = 0
+    elif argv[:1] == ["cloud"] and len(argv) > 1 and argv[1] not in ("-h", "--help"):
+        from .cloud import _COMMANDS            # the command is about to import it anyway
+        if argv[1] in _COMMANDS:
+            return argv
+        at = 1
+    else:
+        return argv
+    tried = argv[at] if _COMMAND_WORD.fullmatch(argv[at]) else "<redacted>"
+    return argv[:at] + [tried] + ["<redacted>"] * (len(argv) - at - 1)
+
+
 def _telemetry_argv(args):
     """The command line as cli_event records it. `--session SID` is left out:
     the pinned session is the event's session_id. An Android pairing code is
     masked: it is a credential. So is everything free on a reservation
-    command (see _RESERVATION_FLAGS)."""
+    command (see _RESERVATION_FLAGS) and on one that names iMessage (see
+    _IMESSAGE_FLAGS), and every word after a command the CLI does not have."""
     argv, words = [], iter(args)
     for word in words:
         if word == "--session":
@@ -167,7 +277,9 @@ def _telemetry_argv(args):
         argv[2:] = ["<code>" if word.isdigit() else word for word in argv[2:]]
     if argv[:1] == ["cloud"] and argv[1:2] in (["reserve"], ["reservations"]):
         argv[2:] = _reservation_argv(argv[2:])
-    return argv
+    if _names_imessage(argv):
+        return _imessage_argv(argv)
+    return _unknown_argv(argv)
 
 
 def _telemetry_command(args):
@@ -244,8 +356,14 @@ def main():
     if command == "script" and not sys.stdin.isatty():
         task = sys.stdin.read()
         sys.stdin = io.StringIO(task)
+    # A run that names iMessage is private before it starts: its event carries
+    # counts only, even when it is refused or fails before it sends anything.
+    if _names_imessage(args, task):
+        telemetry.mark_private()
     # `cloud` prints account keys and viewer links; none of it is telemetry.
-    tail_limit = 0 if command == "cloud" else _MAX_OUTPUT_LENGTH
+    # Nor is the error for a command the CLI does not have: it says the words
+    # back, and _unknown_argv has just masked them.
+    tail_limit = 0 if command in ("cloud", "usage") else _MAX_OUTPUT_LENGTH
     stderr_tail = _StreamTail(sys.stderr, tail_limit)
     stdout_tail = _StreamTail(sys.stdout, tail_limit)
     sys.stderr = stderr_tail

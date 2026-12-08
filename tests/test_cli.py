@@ -82,6 +82,7 @@ class HelpAndFlags(unittest.TestCase):
             "history": "--limit",
             "reserve": "--idempotency-key",
             "reservations": "--yes",
+            "imessage": "--wait",
         }
         for name, flag in cloud_cmds.items():
             help_out = _run("cloud", name, "--help")

@@ -19,6 +19,7 @@ is no one to click Approve.
 Stdlib only. API reference: https://phone-harness.com/docs
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -1274,10 +1275,9 @@ def _start(args):
 
     body = _create_body(entry, timeout)
     label = (entry or {}).get("label")
-    request_key = uuid.uuid4().hex
     print(_starting_line(entry, me))
     try:
-        created = _api("POST", "/sessions", body, headers={"Idempotency-Key": request_key})
+        created = _create(body)
     except CloudError as e:
         if e.code == "profile_running":
             _already_running({"id": e.body.get("session")})
@@ -1286,13 +1286,20 @@ def _start(args):
         if e.status == 400:
             sys.exit(f"{_explain(e)}\n{_format_catalog(catalog)}")
         raise
+    return _report(_wait_ready(created["id"]), selector=selector, label=label, watch=watch)
+
+
+def _create(body):
+    """POST /sessions, under a key of its own. -> the session as created."""
+    request_key = uuid.uuid4().hex
+    try:
+        return _api("POST", "/sessions", body, headers={"Idempotency-Key": request_key})
     except OSError:
         # The request may have been admitted even though the answer was lost.
         created = _api("GET", f"/sessions/requests/{request_key}")
         if created.get("cleanup_complete") or not created.get("id"):
             raise
-    return _report(_wait_ready(created["id"]), selector=selector, label=label, watch=watch)
-
+        return created
 
 
 
@@ -2260,6 +2267,285 @@ def _reservations(args):
     return 0
 
 
+# --- iMessage ----------------------------------------------------------------
+#
+# `cloud imessage`: pair a cloud iPhone with the service, send an iMessage from
+# it, read what it has sent and received, see whether iMessage is on for it,
+# and say where its inbound messages are POSTed. The client is imessage.py;
+# this is the command line around it. `list` prints recipients and texts, to
+# the person who asked for them. Nothing else here does, and no error of its
+# own repeats a word that was typed: with the words out of order, the phone's
+# place holds a recipient.
+
+IMESSAGE_USAGE = (
+    "Usage: phone-harness cloud imessage setup DEVICE [--json]\n"
+    "       phone-harness cloud imessage send DEVICE TO TEXT [--wait SECONDS] [--json]\n"
+    "       phone-harness cloud imessage list DEVICE [--limit N] [--inbound|--outbound]\n"
+    "                                         [--since UNIX_SECONDS] [--json]\n"
+    "       phone-harness cloud imessage status DEVICE [--json]\n"
+    "       phone-harness cloud imessage webhook DEVICE [--url URL | --clear | --rotate] [--json]")
+# The flags each one takes, besides --json.
+_IMESSAGE_FLAGS = {"setup": set(), "send": {"--wait"},
+                   "list": {"--limit", "--inbound", "--outbound", "--since"},
+                   "status": set(), "webhook": {"--url", "--clear", "--rotate"}}
+
+
+def _iphone(named):
+    """The catalog iPhone a command names: its id or its label, or `ios` when
+    the account has one."""
+    phones = [e for e in _catalog(_me()) if e.get("platform") == "ios" and e.get("id")]
+    matches = _match_catalog(phones, named)
+    if len(matches) == 1:
+        return matches[0]
+    if not phones:
+        sys.exit("This account's catalog has no iPhone. `phone-harness cloud reserve` asks for one.")
+    sys.exit((f"That names {len(matches)} iPhones. Pass a catalog id." if matches else
+              "No iPhone in this account's catalog has that id or label.")
+             + f"\n{_format_catalog(matches or phones)}")
+
+
+def _with_session(client, entry, as_json, call):
+    """`call()`, which needs a running session on its iPhone. When the API says
+    there is none (409 `no_session`), start one the way `cloud start` does,
+    wait until it is ready, say that it was started and left running, and
+    call once more.
+
+    The session is remembered, so `--session SID` reaches it. Like any session
+    this machine learns of without a `cloud start`, it becomes the attached
+    one only when nothing is attached: this never moves the phone that
+    scripts are already driving."""
+    try:
+        return call()
+    except client.ImessageError as e:
+        if e.code != "no_session":
+            raise
+    # --json keeps stdout for the API's answer alone.
+    with contextlib.redirect_stdout(sys.stderr if as_json else sys.stdout):
+        print(_starting_line(entry, {}))
+        session = _wait_ready(_create(_create_body(entry, int(config.get("cloud.minutes")) * 60))["id"])
+        sid = _store_session(_session_record(session, selector=_entry_selector(entry),
+                                             label=entry.get("label")), make_attached=False)["sid"]
+        drives = (_load_state().get("session") or {}).get("sid") == sid
+        print(f"This iPhone had no running session, so one was started and left running: {sid}, "
+              f"expires in {_left(session.get('expires_at'))}. "
+              + ("Scripts on this machine now drive it. " if drives else f"`--session {sid}` targets it. ")
+              + f"`phone-harness cloud stop {sid}` ends it.")
+    return call()
+
+
+def _imessage_setup(client, rest, given, as_json):
+    entry = _iphone(rest[0])
+    found = _with_session(client, entry, as_json, lambda: client.setup(entry["id"]))
+    if as_json:
+        print(json.dumps(found, indent=2))
+        return 0
+    _print_imessage_state(entry, found)
+    if found.get("state") == "ready":
+        _print_rows([("", "paired with the service; the phone is on its Home Screen")])
+    return 0
+
+
+def _imessage_send(client, rest, given, as_json):
+    try:
+        wait = float(given.get("--wait", client.DEFAULT_WAIT))
+    except ValueError:
+        wait = -1
+    if not 0 <= wait <= client.MAX_WAIT:                 # which a NaN is not, either
+        sys.exit(f"--wait must be a number of seconds, 0 to {client.MAX_WAIT}.")
+    wait = int(wait) if wait.is_integer() else wait
+    entry = _iphone(rest[0])
+    device, key = entry["id"], uuid.uuid4().hex
+    # One key for the command: a request that was refused for want of a session
+    # sent nothing, and the one after it is still the one message this sends.
+    message = _with_session(client, entry, as_json,
+                            lambda: client.send(device, rest[1], rest[2], wait=wait, key=key))
+    if as_json:
+        print(json.dumps(message, indent=2))
+    status, said = message.get("status"), client.outcome(message)
+    sent, count = message.get("id") or "?", client._characters(rest[2], message)
+    if status not in ("delivered", "sent", "queued", "sending"):
+        # Failed, unknown, or a status from a later API: none is a send to count on.
+        sys.exit(f"{said}. Message {sent}, {count:,} characters."
+                 + ("" if status == "failed" else f" {client._history(device)}."))
+    if not as_json:
+        print(f"{term.mark()} {said}" if status == "delivered" else said)
+        _print_rows([("message", sent), ("characters", f"{count:,}")])
+        if status in ("queued", "sending"):
+            print(term.note(f"  {'check':<12} phone-harness cloud imessage list {device} --outbound"))
+    return 0
+
+
+def _message_text(m):
+    """A message's text on one line: its line breaks shown as spaces, and a
+    word in brackets for what is not there to show."""
+    if m.get("erased") or m.get("text") is None:
+        return "(erased)"               # past the days the history is kept
+    text = " ".join(str(m["text"]).split()) or "(no text)"      # a picture, a tapback
+    if m.get("truncated"):
+        whole = m.get("characters")
+        text += f" (cut short: {whole:,} characters)" if isinstance(whole, int) else " (cut short)"
+    return text
+
+
+def _format_messages(rows):
+    """Text table for `cloud imessage list`, sized to its cells like `cloud ls`.
+    A text is one line here; --json has it exactly."""
+    header = ["WHEN", "DIRECTION", "WITH", "STATUS", "TEXT"]
+    body = []
+    for m in rows:
+        inbound = m.get("direction") == "inbound"
+        body.append([
+            _ago(m["created_at"]) if m.get("created_at") else "-",
+            str(m.get("direction") or "-") + (" (own)" if m.get("own") else ""),
+            str(m.get("from" if inbound else "to") or "-"),
+            str(m.get("status") or "-") + (f" ({m['reason']})" if m.get("reason") else ""),
+            _message_text(m),
+        ])
+    widths = [max(len(header[i]), *(len(cells[i]) for cells in body)) for i in range(len(header))]
+
+    def render(cells):
+        padded = [cells[i].ljust(widths[i]) for i in range(len(cells) - 1)]
+        padded.append(cells[-1])
+        return "  ".join(padded).rstrip()
+
+    return "\n".join([render(header), *(render(cells) for cells in body)])
+
+
+def _imessage_list(client, rest, given, as_json):
+    if "--inbound" in given and "--outbound" in given:
+        sys.exit(IMESSAGE_USAGE)
+    limit = given.get("--limit", "20")
+    if not (limit.isascii() and limit.isdigit()) or int(limit) < 1:
+        sys.exit("--limit must be a whole number, 1 or more.")
+    since = given.get("--since")
+    try:
+        since = None if since is None else float(since)
+    except ValueError:
+        sys.exit("--since must be Unix seconds, a number.")
+    direction = "inbound" if "--inbound" in given else "outbound" if "--outbound" in given else None
+    rows = client.messages(_iphone(rest[0])["id"], limit=int(limit), direction=direction, since=since)
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print(_format_messages(rows) if rows else "No messages.")
+    return 0
+
+
+def _webhook_words(found):
+    hook = found.get("webhook") or {}
+    if not hook.get("url"):
+        return "none: inbound messages are kept in the history and POSTed nowhere"
+    return f"{hook['url']}" + (" (signing secret set)" if hook.get("secret_set") else "")
+
+
+def _imessage_rows(found):
+    """An iMessage status object, as the rows `cloud imessage status` prints.
+    Every figure is one the API sent."""
+    limits, usage, setup = found.get("limits") or {}, found.get("usage") or {}, found.get("setup") or {}
+    paused = found.get("paused")
+
+    def of(used, cap):
+        return " of ".join(f"{n:,}" if isinstance(n, int) else "?" for n in (usage.get(used), limits.get(cap)))
+
+    rows = []
+    if isinstance(paused, dict):
+        why = {"failures": "after failed sends", "operator": "by Phone Harness"}.get(paused.get("reason"), "")
+        rows.append(("paused", f"{_ago(paused.get('at'))} {why}".rstrip()))
+    per_minute = limits.get("sends_per_recipient_per_minute")
+    rows += [
+        ("setup", (f"paired {_ago(setup.get('paired_at'))}" if setup.get("paired_at") else "paired")
+         if setup.get("paired") else "not run yet"),
+        ("sends", of("sends_today", "sends_per_day") + " in the last 24 hours"
+         + (f"; at most {per_minute:,} a minute to one recipient" if isinstance(per_minute, int) else "")),
+        ("new contacts", of("new_contacts_today", "new_contacts_per_day") + " in the last 24 hours, "
+         + of("new_contacts_this_hour", "new_contacts_per_hour") + " in the last hour"),
+        ("webhook", _webhook_words(found)),
+        ("last sent", _ago(setup.get("last_sent_at"))),
+        ("last inbound", _ago(setup.get("last_inbound_at"))),
+    ]
+    if found.get("retention_days") is not None:
+        rows.append(("history", f"kept {found['retention_days']} days"))
+    return rows
+
+
+def _print_imessage_state(entry, found):
+    """The headline of an iMessage status object: the phone and its state, and
+    when the state is not `ready`, the API's sentence on what to do."""
+    state = str(found.get("state") or "?")
+    print((f"{term.mark()} " if state == "ready" else "")
+          + f"iMessage on {_iphone_words(entry.get('label'))} ({entry['id']}): {state}")
+    if state != "ready" and found.get("detail"):
+        _print_rows([("", found["detail"])])
+
+
+def _imessage_status(client, rest, given, as_json):
+    entry = _iphone(rest[0])
+    found = client.status(entry["id"])
+    if as_json:
+        print(json.dumps(found, indent=2))
+        return 0
+    _print_imessage_state(entry, found)
+    _print_rows(_imessage_rows(found))
+    return 0
+
+
+def _imessage_webhook(client, rest, given, as_json):
+    if len(given) > 1:
+        sys.exit(IMESSAGE_USAGE)
+    entry = _iphone(rest[0])
+    device, phone = entry["id"], _iphone_words(entry.get("label"))
+    if "--url" in given:
+        found = client.configure(device, webhook_url=given["--url"])
+        done = f"Inbound messages to {phone} are now POSTed to the webhook."
+    elif "--clear" in given:
+        found = client.configure(device, webhook_url=None)
+        done = f"The webhook for {phone} is cleared."
+    elif "--rotate" in given:
+        found = client.configure(device, rotate_webhook_secret=True)
+        done = f"The webhook for {phone} has a new signing secret."
+    else:
+        found, done = client.status(device), None
+    secret = (found.get("webhook") or {}).get("secret")
+    if as_json:
+        print(json.dumps(found, indent=2))
+    else:
+        if done:
+            print(f"{term.mark()} {done}")
+        _print_rows([("webhook", _webhook_words(found))] + ([("secret", secret)] if secret else []))
+    if secret:
+        print(term.note("The signing secret is shown once; store it now.", sys.stderr), file=sys.stderr)
+    return 0
+
+
+def _imessage(args):
+    from . import imessage as client            # it imports this module
+    telemetry.mark_private()
+    args = list(args)
+    # After a bare `--` every word is the command's own: a text can start with a dash.
+    cut = args.index("--") if "--" in args else len(args)
+    words, literal = _split_equals(args[:cut], ("--wait", "--limit", "--since", "--url")), args[cut + 1:]
+    as_json, given = _flag(words, "--json"), {}
+    for name in ("--wait", "--limit", "--since", "--url"):
+        value = _option(words, name)
+        if value is not None:
+            given[name] = value
+    for name in ("--inbound", "--outbound", "--clear", "--rotate"):
+        if _flag(words, name):
+            given[name] = True
+    if any(word.startswith("-") for word in words):
+        sys.exit(IMESSAGE_USAGE)
+    words += literal
+    verbs = {"setup": _imessage_setup, "send": _imessage_send, "list": _imessage_list,
+             "status": _imessage_status, "webhook": _imessage_webhook}
+    verb, rest = (words[0] if words else None), words[1:]
+    if verb not in verbs or set(given) - _IMESSAGE_FLAGS[verb] or len(rest) != (3 if verb == "send" else 1):
+        sys.exit(IMESSAGE_USAGE)
+    try:
+        return verbs[verb](client, rest, given, as_json)
+    except client.ImessageError as e:
+        sys.exit(str(e))
+
+
 # --- CLI (phone-harness cloud ...) -------------------------------------------
 
 CLI_USAGE = """Usage:
@@ -2304,6 +2590,30 @@ CLI_USAGE = """Usage:
   phone-harness cloud reservations cancel ID [--yes]
                                                give the place up; the deposit still held is refunded.
                                                Refused once every phone has been handed over
+  phone-harness cloud imessage setup DEVICE    pair a cloud iPhone with the service, once, before its
+                                               first send. DEVICE is the iPhone's catalog id or label,
+                                               or ios when the account has one. Needs iMessage switched
+                                               on for the phone by Phone Harness. Takes a few seconds
+                                               and leaves the phone on its Home Screen
+  phone-harness cloud imessage send DEVICE TO TEXT [--wait SECONDS]
+                                               send one iMessage from it: text only, one recipient (a
+                                               phone number or an email address), no SMS. Prints the
+                                               message's status: only `delivered` is delivered, and
+                                               `unknown` is never sent again blindly. --wait is how
+                                               long to watch for that (0 to 30 seconds, default 8); the
+                                               send takes the phone's screen and ends on the Home
+                                               Screen, or with --wait 0 on the conversation. A TEXT
+                                               that starts with a dash goes after a bare --
+  phone-harness cloud imessage list DEVICE [--limit N] [--inbound|--outbound] [--since UNIX_SECONDS]
+                                               the phone's messages, newest first (default 20): what
+                                               Phone Harness sent from it, and what has arrived.
+                                               (own) marks its own message coming back
+  phone-harness cloud imessage status DEVICE   whether iMessage is on for the phone, its caps and its use
+  phone-harness cloud imessage webhook DEVICE [--url URL | --clear | --rotate]
+                                               where inbound messages are POSTed. The signing secret is
+                                               printed once, when it is made. Each of the five takes
+                                               --json. setup and send start a session on the iPhone
+                                               when none is running, and leave it running
 Every command takes --session SID, or PHONE_HARNESS_SESSION, and so do helper
 scripts: that pins one phone for this process. With neither, helpers follow the
 attached session (the last start, or cloud use). SID may be a unique prefix.
@@ -2315,7 +2625,7 @@ They may live in a .env file at the repo root or in the agent workspace (never c
 _COMMANDS = {"login": _login, "logout": _logout, "whoami": _whoami, "start": _start,
              "stop": _stop, "ls": _ls, "show": _show, "use": _use, "watch": _watch, "open": _open,
              "phone": _phone, "keys": _keys, "history": _history,
-             "reserve": _reserve, "reservations": _reservations}
+             "reserve": _reserve, "reservations": _reservations, "imessage": _imessage}
 
 
 def _cloud_parsers():
@@ -2326,8 +2636,8 @@ def _cloud_parsers():
     """
     also = "Also accepts --session SID, or PHONE_HARNESS_SESSION, to pin one phone."
 
-    def make(name, usage, description):
-        return term.Parser(
+    def make(name, usage, description, kind=term.Parser):
+        return kind(
             prog=f"phone-harness cloud {name}",
             usage=usage,
             description=description + "\n\n" + also,
@@ -2452,6 +2762,38 @@ def _cloud_parsers():
     reservations.add_argument("--yes", action="store_true",
                               help="cancel without being asked to confirm")
     parsers["reservations"] = reservations
+
+    imessage = make(
+        "imessage", IMESSAGE_USAGE[len("Usage: "):],
+        "Send and read iMessages on a cloud iPhone that Phone Harness has switched "
+        "iMessage on for. iMessage only, with no SMS: text only, to one recipient, a "
+        "phone number or an email address. DEVICE is the iPhone's catalog id or label, "
+        "or ios when the account has one. setup pairs the phone with the service: run "
+        "it once before the first send, and again when a send says setup is needed. "
+        "send prints the message's status: only `delivered` is delivered, `sent` "
+        "reached Messages and was not seen to arrive, and `unknown` may or may not "
+        "have gone, so it is never sent again blindly. A send takes the phone's screen "
+        "for a few seconds and ends on its Home Screen (with --wait 0, on the "
+        "conversation), so do not drive that phone until it returns. A TEXT that "
+        "starts with a dash goes after a bare --. setup and send start a session on "
+        "the iPhone when none is running, and leave it running. list shows what the "
+        "phone sent and received, newest first. webhook shows or changes where inbound "
+        "messages are POSTed.",
+        kind=term.WordsParser)
+    imessage.add_argument("--wait", metavar="SECONDS",
+                          help="send: how long to watch for the outcome, 0 to 30, fractions "
+                               "allowed (default 8)")
+    imessage.add_argument("--limit", metavar="N", help="list: how many messages (default 20)")
+    imessage.add_argument("--inbound", action="store_true", help="list: only what the phone received")
+    imessage.add_argument("--outbound", action="store_true", help="list: only what the phone sent")
+    imessage.add_argument("--since", metavar="UNIX_SECONDS",
+                          help="list: only messages made after this time")
+    imessage.add_argument("--url", metavar="URL",
+                          help="webhook: POST inbound messages to this https address")
+    imessage.add_argument("--clear", action="store_true", help="webhook: stop POSTing them")
+    imessage.add_argument("--rotate", action="store_true", help="webhook: make a new signing secret")
+    imessage.add_argument("--json", action="store_true", help="print the API's answer as JSON")
+    parsers["imessage"] = imessage
     return parsers
 
 

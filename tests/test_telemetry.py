@@ -38,6 +38,8 @@ class Telemetry(unittest.TestCase):
         self.addCleanup(sender.stop)
         telemetry._session.clear()
         self.addCleanup(telemetry._session.clear)
+        telemetry._private.clear()              # a process that touched iMessage sends counts only
+        self.addCleanup(telemetry._private.clear)
 
     def event(self, **kw):
         telemetry.capture_cli_event(**{"action": "completed", "command": "script", **kw})

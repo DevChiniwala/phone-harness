@@ -64,6 +64,18 @@ class Parser(argparse.ArgumentParser):
         self.exit(2)
 
 
+class WordsParser(Parser):
+    """For a command whose own words can start with a dash, as a message can.
+
+    Words after a bare `--` are the command's, and are not read for flags."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        args = list(sys.argv[1:] if args is None else args)
+        if "--" in args:
+            args = args[:args.index("--")]
+        return super().parse_known_args(args, namespace)
+
+
 def reject_unknown_flags(parser, argv):
     """Accept this command's flags. Leave other words for the command itself.
 
