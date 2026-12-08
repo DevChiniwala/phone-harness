@@ -2276,6 +2276,11 @@ def _reservations(args):
 # the person who asked for them. Nothing else here does, and no error of its
 # own repeats a word that was typed: with the words out of order, the phone's
 # place holds a recipient.
+#
+# A phone that iMessage is not switched on for is not an error to `status` or
+# to `list`: the API answers the first with the state `not_enabled` and the
+# second with an empty history, and each is printed as that. Only a send and
+# a setup are refused.
 
 IMESSAGE_USAGE = (
     "Usage: phone-harness cloud imessage setup DEVICE [--json]\n"
@@ -2335,6 +2340,13 @@ def _with_session(client, entry, as_json, call):
 
 def _imessage_setup(client, rest, given, as_json):
     entry = _iphone(rest[0])
+    # Setup can wait half a minute, and for an answer that only the phone's
+    # screen can give. That is of use before it starts, not after it failed.
+    out = sys.stderr if as_json else sys.stdout         # --json keeps stdout for the API's answer
+    print(term.note(f"Setting up iMessage on {_iphone_words(entry.get('label'))}: about five seconds, and up "
+                    "to half a minute when the phone does not answer.\nIf the phone's screen asks a "
+                    "question, choose Allow or Always Allow; setup waits for the answer.", out),
+          file=out, flush=True)
     found = _with_session(client, entry, as_json, lambda: client.setup(entry["id"]))
     if as_json:
         print(json.dumps(found, indent=2))
@@ -2363,6 +2375,8 @@ def _imessage_send(client, rest, given, as_json):
         print(json.dumps(message, indent=2))
     status, said = message.get("status"), client.outcome(message)
     sent, count = message.get("id") or "?", client._characters(rest[2], message)
+    # `sent` is a success: its delivery was not seen, which is not a failure.
+    # `queued` and `sending` are still going, and that is not one either.
     if status not in ("delivered", "sent", "queued", "sending"):
         # Failed, unknown, or a status from a later API: none is a send to count on.
         sys.exit(f"{said}. Message {sent}, {count:,} characters."
@@ -2380,7 +2394,7 @@ def _message_text(m):
     word in brackets for what is not there to show."""
     if m.get("erased") or m.get("text") is None:
         return "(erased)"               # past the days the history is kept
-    text = " ".join(str(m["text"]).split()) or "(no text)"      # a picture, a tapback
+    text = " ".join(str(m["text"]).split()) or "(no text)"      # nothing but spaces
     if m.get("truncated"):
         whole = m.get("characters")
         text += f" (cut short: {whole:,} characters)" if isinstance(whole, int) else " (cut short)"
@@ -2423,11 +2437,19 @@ def _imessage_list(client, rest, given, as_json):
     except ValueError:
         sys.exit("--since must be Unix seconds, a number.")
     direction = "inbound" if "--inbound" in given else "outbound" if "--outbound" in given else None
-    rows = client.messages(_iphone(rest[0])["id"], limit=int(limit), direction=direction, since=since)
+    device = _iphone(rest[0])["id"]
+    rows = client.messages(device, limit=int(limit), direction=direction, since=since)
     if as_json:
         print(json.dumps(rows, indent=2))
+    elif rows:
+        print(_format_messages(rows))
+    elif direction or since is not None:
+        print("No messages.")
     else:
-        print(_format_messages(rows) if rows else "No messages.")
+        # A whole history that is empty is also what a phone with iMessage
+        # switched off answers, and only its status tells the two apart.
+        print(f"No messages. `phone-harness cloud imessage status {device}` says whether iMessage is on "
+              "for this phone.")
     return 0
 
 
@@ -2593,21 +2615,24 @@ CLI_USAGE = """Usage:
   phone-harness cloud imessage setup DEVICE    pair a cloud iPhone with the service, once, before its
                                                first send. DEVICE is the iPhone's catalog id or label,
                                                or ios when the account has one. Needs iMessage switched
-                                               on for the phone by Phone Harness. Takes a few seconds
-                                               and leaves the phone on its Home Screen
+                                               on for the phone by Phone Harness. Takes about five
+                                               seconds, up to half a minute when the phone does not
+                                               answer, and leaves the phone on its Home Screen
   phone-harness cloud imessage send DEVICE TO TEXT [--wait SECONDS]
                                                send one iMessage from it: text only, one recipient (a
                                                phone number or an email address), no SMS. Prints the
-                                               message's status: only `delivered` is delivered, and
-                                               `unknown` is never sent again blindly. --wait is how
-                                               long to watch for that (0 to 30 seconds, default 8); the
-                                               send takes the phone's screen and ends on the Home
-                                               Screen, or with --wait 0 on the conversation. A TEXT
-                                               that starts with a dash goes after a bare --
+                                               message's status. Only `delivered` was seen to arrive;
+                                               `sent` is not a failure and is never sent again to make
+                                               sure, and `unknown` is never sent again blindly. --wait
+                                               is how long to watch for that (0 to 30 seconds, default
+                                               8); the send takes the phone's screen and ends on the
+                                               Home Screen, or with --wait 0 on the conversation. A
+                                               TEXT that starts with a dash goes after a bare --
   phone-harness cloud imessage list DEVICE [--limit N] [--inbound|--outbound] [--since UNIX_SECONDS]
                                                the phone's messages, newest first (default 20): what
                                                Phone Harness sent from it, and what has arrived.
-                                               (own) marks its own message coming back
+                                               (own) marks its own message coming back. A reply shows
+                                               up a few seconds after it reaches the phone
   phone-harness cloud imessage status DEVICE   whether iMessage is on for the phone, its caps and its use
   phone-harness cloud imessage webhook DEVICE [--url URL | --clear | --rotate]
                                                where inbound messages are POSTed. The signing secret is
@@ -2769,16 +2794,21 @@ def _cloud_parsers():
         "iMessage on for. iMessage only, with no SMS: text only, to one recipient, a "
         "phone number or an email address. DEVICE is the iPhone's catalog id or label, "
         "or ios when the account has one. setup pairs the phone with the service: run "
-        "it once before the first send, and again when a send says setup is needed. "
-        "send prints the message's status: only `delivered` is delivered, `sent` "
-        "reached Messages and was not seen to arrive, and `unknown` may or may not "
-        "have gone, so it is never sent again blindly. A send takes the phone's screen "
-        "for a few seconds and ends on its Home Screen (with --wait 0, on the "
-        "conversation), so do not drive that phone until it returns. A TEXT that "
-        "starts with a dash goes after a bare --. setup and send start a session on "
-        "the iPhone when none is running, and leave it running. list shows what the "
-        "phone sent and received, newest first. webhook shows or changes where inbound "
-        "messages are POSTed.",
+        "it once before the first send, and again when a send says setup is needed. It "
+        "takes about five seconds, and up to half a minute when the phone does not "
+        "answer or while iOS waits on its screen for an answer to a question. send "
+        "prints the message's status: only `delivered` was seen to arrive; `sent` "
+        "reached Messages and its delivery was not seen, which is not a failure, so it "
+        "is never sent again to make sure; `unknown` may or may not have gone, so it is "
+        "never sent again blindly. A send takes the phone's screen for a few seconds "
+        "and ends on its Home Screen (with --wait 0, on the conversation), so do not "
+        "drive that phone until it returns. A TEXT that starts with a dash goes after "
+        "a bare --. setup and send start a session on the iPhone when none is running, "
+        "and leave it running. list shows what the phone sent and received, newest "
+        "first; a reply is recorded a few seconds after it reaches the phone. status "
+        "says whether iMessage is on for the phone: one it is not on for is "
+        "`not_enabled`, and its history is empty. webhook shows or changes where "
+        "inbound messages are POSTed.",
         kind=term.WordsParser)
     imessage.add_argument("--wait", metavar="SECONDS",
                           help="send: how long to watch for the outcome, 0 to 30, fractions "

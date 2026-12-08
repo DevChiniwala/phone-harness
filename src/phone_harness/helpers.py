@@ -605,12 +605,13 @@ def push_file(path):
 def send_imessage(to, text, wait=8):
     """Send one iMessage from a cloud iPhone to one phone number or email
     address: text only, no SMS. Prints what became of it and returns the
-    message {id, status, reason, characters, ...}. Only status 'delivered' is
-    delivered; 'unknown' may have gone, so never send it again blindly.
-    `wait` is how long to watch for that, 0 to 30 seconds. The send takes the
-    phone's screen for a few seconds and leaves it on the Home Screen, or on
-    the conversation when `wait` is 0. Needs iMessage switched on for the
-    phone by Phone Harness. Cloud iPhones only."""
+    message {id, status, reason, characters, ...}. Only status 'delivered'
+    was seen to arrive. 'sent' is not a failure and may well have arrived:
+    never send it again to make sure. 'unknown' may have gone, so never send
+    it again blindly. `wait` is how long to watch for that, 0 to 30 seconds.
+    The send takes the phone's screen for a few seconds and leaves it on the
+    Home Screen, or on the conversation when `wait` is 0. Needs iMessage
+    switched on for the phone by Phone Harness. Cloud iPhones only."""
     from . import imessage
     return imessage.send_imessage(to, text, phone, wait=wait)
 
@@ -619,7 +620,9 @@ def list_imessages(limit=20, direction=None, since=None):
     """The cloud iPhone's iMessages, newest first: what Phone Harness sent
     from it, and what has arrived. A reply is a message with direction
     'inbound'; skip one whose `own` is true, the phone's own message coming
-    back to it. `direction` is 'inbound' or 'outbound'; `since` is Unix
+    back to it. A reply is recorded a few seconds after it reaches the phone,
+    and one with no space, vowel or digit in it (a lone 'k', an emoji) is
+    never recorded. `direction` is 'inbound' or 'outbound'; `since` is Unix
     seconds, and only messages made after it are returned. Cloud iPhones
     only."""
     from . import imessage

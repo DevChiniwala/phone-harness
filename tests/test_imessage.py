@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,15 @@ def status_object(device, **over):
             "retention_days": 30, **over}
 
 
+def switched_off(device):
+    """The status of a phone Phone Harness has not switched iMessage on for."""
+    off = status_object(device, enabled=False, state="not_enabled",
+                        detail="iMessage is not switched on for this phone.",
+                        usage={"sends_today": 0, "new_contacts_today": 0, "new_contacts_this_hour": 0})
+    off["setup"].update(paired=False, paired_at=None, last_inbound_at=None, last_sent_at=None)
+    return off
+
+
 def outbound(n, device, to, text, status="delivered", reason=None, age=0.0):
     made = time.time() - age
     return {"id": "msg_" + f"{n:024x}", "device_id": device, "direction": "outbound", "to": to, "text": text,
@@ -84,6 +94,7 @@ def inbound(n, device, sender, text, own=False, age=0.0):
 
 
 NO_SESSION = {"error": "Start a session on this iPhone first", "code": "no_session"}
+NOT_ENABLED = {"error": "iMessage is not switched on for this iPhone", "code": "imessage_not_enabled"}
 BUSY = (503, {"error": "Too many messages are being sent right now", "code": "imessage_busy",
               "retry_after_seconds": 1}, {"Retry-After": "1"})
 
@@ -133,7 +144,8 @@ class FakeApi(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if path == "/me":
             phones = [{"platform": "ios", "kind": "device", "id": device, "label": label, "state": "available",
-                       "imessage": {"enabled": True, "state": c.settings[device]["state"]}}
+                       "imessage": {"enabled": c.settings[device]["enabled"],
+                                    "state": c.settings[device]["state"]}}
                       for device, label in c.phones.items()]
             saved = {"platform": "android", "kind": "emulator", "id": "prof-1", "label": "Saved phone",
                      "state": "stored"}
@@ -174,6 +186,8 @@ class FakeApi(BaseHTTPRequestHandler):
         if c.refuse:
             status, payload, *headers = c.refuse.pop(0)
             return status, payload, (headers[0] if headers else None)
+        if not c.settings[device]["enabled"]:
+            return 403, NOT_ENABLED, None       # the switch: status, history and settings still answer
         if c.needs_session and device not in [held for held, _session in c.sessions.values()]:
             return 409, {**NO_SESSION, "device_id": device}, None
         return None
@@ -269,7 +283,7 @@ class FakeApi(BaseHTTPRequestHandler):
         c = FakeApi
         if set(query) - {"limit", "cursor", "direction", "since"}:
             return self._send(400, {"error": "Unknown query field", "code": "bad_request"})
-        rows = list(reversed(c.history[device]))
+        rows = list(reversed(c.history[device])) if c.settings[device]["enabled"] else []
         if query.get("direction"):
             rows = [row for row in rows if row["direction"] == query["direction"]]
         if query.get("since"):
@@ -501,14 +515,23 @@ class Send(ImessageCase):
         hint = f"`phone-harness cloud imessage list {IPHONE} --outbound` shows what the phone sent"
         for status, reason, code, says in (
                 ("delivered", None, 0, "delivered: Messages showed Delivered"),
-                ("sent", None, 0, "sent: the phone handed it to Messages and no Delivered was seen within the "
-                                  "wait; the other phone may be off, and this is not updated later"),
-                ("queued", None, 0, "queued: the phone has been asked and has not picked it up yet"),
-                ("sending", None, 0, "sending: the phone has picked it up and has not finished"),
-                ("failed", "not_imessage", 1, "failed: the recipient is not on iMessage (not_imessage)."),
+                ("sent", None, 0, "sent: the phone handed it to Messages, and its delivery was not seen "
+                                  "within the wait. That is not a failure, and it may well have been "
+                                  "delivered: do not send it again to make sure"),
+                ("queued", None, 0, "queued: still going; the phone has been asked and has not picked the "
+                                    "message up yet"),
+                ("sending", None, 0, "sending: still going; the phone has picked the message up and has not "
+                                     "finished"),
+                ("failed", "not_imessage", 1, "failed: Messages said Not Delivered and the conversation is a "
+                                              "text-message one, so the recipient is not on iMessage "
+                                              "(not_imessage)."),
                 ("failed", "not_delivered", 1, "failed: Messages said Not Delivered (not_delivered)."),
-                ("failed", "phone_did_not_respond", 1, "failed: the phone never picked the message up"),
-                ("failed", "shortcut_failed", 1, "failed: the phone could not run the shortcut"),
+                ("failed", "phone_did_not_respond", 1, "failed: the phone never picked the message up (asleep "
+                                                       "past waking, offline, or without the shortcut Phone "
+                                                       "Harness puts on it), so nothing was sent "
+                                                       "(phone_did_not_respond)."),
+                ("failed", "shortcut_failed", 1, "failed: the phone's host could not start the shortcut, so "
+                                                 "nothing was sent (shortcut_failed)."),
                 ("failed", "phone_needs_update", 1, "failed: the phone's host software is too old"),
                 ("failed", "a_reason_from_later", 1, "failed: it did not go (a_reason_from_later)."),
                 ("failed", None, 1, "failed: it did not go."),
@@ -531,13 +554,23 @@ class Send(ImessageCase):
                 if status in ("queued", "sending"):
                     self.assertIn(f"phone-harness cloud imessage list {IPHONE} --outbound", r.stdout)
 
-    def test_a_phone_that_stopped_to_ask_for_a_permission_gets_its_own_help(self):
+    def test_sent_is_a_success_that_is_not_called_delivered_and_is_never_sent_again(self):
+        FakeApi.outcome = ("sent", None)
+        r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("That is not a failure, and it may well have been delivered: do not send it again to "
+                      "make sure", r.stdout)
+        self.assertNotIn(MARK, r.stdout)
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_a_phone_that_stopped_to_ask_a_question_gets_its_own_help(self):
         FakeApi.outcome = ("failed", "setup_incomplete")
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("failed: the phone stopped to ask for a permission, so nothing was sent "
-                      "(setup_incomplete). Open the phone, choose Allow on what it asks, and send again; "
-                      "`phone-harness cloud open` puts the phone in front of a person.", r.stderr)
+        self.assertIn("failed: the phone stopped to ask a question before it took the message, so nothing was "
+                      "sent and nothing will be (setup_incomplete). Answer it on the phone's screen (Allow, or "
+                      "Always Allow), then send again; `phone-harness cloud open` puts the phone in front of "
+                      "a person.", r.stderr)
 
     def test_json_prints_the_message_and_keeps_the_exit_code(self):
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--json")
@@ -547,7 +580,7 @@ class Send(ImessageCase):
         failed = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--json")
         self.assertEqual(failed.returncode, 1)
         self.assertEqual(json.loads(failed.stdout)["status"], "failed")
-        self.assertIn("failed: the recipient is not on iMessage", failed.stderr)
+        self.assertIn("so the recipient is not on iMessage (not_imessage).", failed.stderr)
 
     def test_a_text_that_starts_with_a_dash_goes_after_two_dashes(self):
         text = "- milk\n- eggs"
@@ -702,6 +735,19 @@ class Send(ImessageCase):
         [sent] = FakeApi.history[IPHONE]                    # one message, not two
         self.assertIn(sent["id"], r.stdout)
 
+    def test_a_repeat_that_finds_the_first_request_still_going_says_so_and_is_no_failure(self):
+        # The first answer never came. The same key again is answered with the message as it stands.
+        for standing in ("queued", "sending"):
+            FakeApi.requests, FakeApi.drop, FakeApi.outcome = [], 1, (standing, None)
+            r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), standing)
+            first, second = self.sends()
+            self.assertEqual(first[2]["idempotency-key"], second[2]["idempotency-key"])
+            self.assertIn(f"{standing}: still going; the phone has ", r.stdout)
+            self.assertIn(f"phone-harness cloud imessage list {IPHONE} --outbound", r.stdout)
+            self.assertNotIn(MARK, r.stdout)
+        self.assertEqual(len(FakeApi.history[IPHONE]), 2)                   # one message for each command
+
     def test_two_lost_answers_leave_the_send_unconfirmed_and_it_is_not_tried_again(self):
         FakeApi.drop = 2
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
@@ -714,10 +760,13 @@ class Send(ImessageCase):
         self.assertEqual(len(FakeApi.history[IPHONE]), 1)
 
     def test_a_refusal_that_follows_a_lost_answer_does_not_say_that_nothing_was_sent(self):
-        # The refusal is of the second request. Nothing says what became of the first.
+        # The refusal is of the second request. Nothing says what became of the first: a repeat is
+        # looked up before anything is checked, but no refusal says that the service could look.
         for refusal, word in (((429, {"error": "Too many messages to one recipient", "code": "rate_limited",
                                       "limit": "sends_per_recipient_per_minute", "retry_after_seconds": 30}),
                                "rate_limited"),
+                              ((503, {"error": "iMessage is closed on the service",
+                                      "code": "imessage_unavailable"}), "imessage_unavailable"),
                               ((409, {"error": "The phone is busy with another operation",
                                       "retry_after_seconds": 1}), "HTTP 409"),
                               ((409, NO_SESSION), "no_session")):
@@ -816,6 +865,12 @@ class NoSession(ImessageCase):
         self.assertEqual(len(self.sends()), 1)
 
 
+# What `cloud imessage setup` says before it starts, which is while it can be of use.
+SETTING_UP = [f"Setting up iMessage on your iPhone, {LABEL}: about five seconds, and up to half a minute when "
+              "the phone does not answer.",
+              "If the phone's screen asks a question, choose Allow or Always Allow; setup waits for the answer."]
+
+
 class Setup(ImessageCase):
     def test_setup_posts_nothing_but_the_request_and_prints_the_state(self):
         FakeApi.settings[IPHONE].update(state="needs_setup", detail="Run setup once to pair this iPhone.")
@@ -826,10 +881,12 @@ class Setup(ImessageCase):
         self.assertEqual(path, f"/me/devices/{IPHONE}/imessage/setup")
         self.assertIsNone(body)
         self.assertEqual(headers["authorization"], f"Bearer {KEY}")
-        self.assertEqual(r.stdout.splitlines()[0], f"{MARK} iMessage on your iPhone, {LABEL} ({IPHONE}): ready")
+        self.assertEqual(r.stdout.splitlines()[:3],
+                         SETTING_UP + [f"{MARK} iMessage on your iPhone, {LABEL} ({IPHONE}): ready"])
         self.assertIn("the phone is on its Home Screen", r.stdout)
         as_json = self.imessage("setup", IPHONE, "--json")
-        self.assertEqual(json.loads(as_json.stdout)["state"], "ready")
+        self.assertEqual(json.loads(as_json.stdout)["state"], "ready")     # stdout is the answer alone
+        self.assertEqual(as_json.stderr.splitlines(), SETTING_UP)
 
     def test_setup_allows_the_phone_the_time_it_can_take(self):
         seen = {}
@@ -841,16 +898,21 @@ class Setup(ImessageCase):
             self.assertEqual(imessage.setup(IPHONE)["state"], "ready")
         self.assertEqual((seen["method"], seen["path"], seen["body"]),
                          ("POST", f"/me/devices/{IPHONE}/imessage/setup", None))
-        self.assertGreaterEqual(seen["timeout"], 45)
+        # About five seconds, and about half a minute when the phone does not
+        # answer or nobody answers what its screen asks.
+        self.assertGreaterEqual(seen["timeout"], 60)
 
     def test_a_phone_that_did_not_finish_is_told_in_the_apis_own_words(self):
-        said = ("The phone asked for a permission and nobody answered. Open the phone, run PH Setup once, "
-                "choose Allow, and try again")
-        self.refuse((409, {"error": said, "code": "imessage_needs_setup"}))
-        r = self.imessage("setup", IPHONE)
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr.strip(), said)
-        self.assertEqual(r.stdout, "")
+        # The API says which it was, and its sentence is printed as it is: nothing is added to it.
+        for said in ("This iPhone asked a question and nobody answered it. Answer it on the phone's screen "
+                     "(Allow, or Always Allow), then run setup again.",
+                     "The Phone Harness shortcuts are not on this iPhone yet. Phone Harness puts them there: "
+                     "write to support."):
+            self.refuse((409, {"error": said, "code": "imessage_needs_setup"}))
+            r = self.imessage("setup", IPHONE)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stderr.strip(), said)
+            self.assertEqual(r.stdout.splitlines(), SETTING_UP)
 
     def test_a_state_that_is_not_ready_is_printed_with_what_to_do(self):
         def api(method, path, body=None, **kw):
@@ -861,7 +923,7 @@ class Setup(ImessageCase):
         out = io.StringIO()
         with mock.patch.object(cloud, "_api", api), contextlib.redirect_stdout(out):
             self.assertEqual(cloud.cli(["imessage", "setup", IPHONE]), 0)
-        self.assertEqual(out.getvalue().splitlines(), [
+        self.assertEqual(out.getvalue().splitlines(), SETTING_UP + [
             f"iMessage on your iPhone, {LABEL} ({IPHONE}): paused",
             "               Sending is paused after five failed sends."])
 
@@ -1004,12 +1066,12 @@ class Read(ImessageCase):
         everything = self.imessage("list", IPHONE, "--limit", "500", "--json")
         self.assertEqual(len(json.loads(everything.stdout)), 150)              # and it stops at the end
 
-    def test_what_was_erased_or_cut_short_or_had_no_text_says_so(self):
+    def test_what_was_erased_or_cut_short_or_was_only_spaces_says_so(self):
         gone = {**inbound(1, IPHONE, None, "x", age=90), "text": None, "from": None, "erased": True}
         long = {**inbound(2, IPHONE, REPLY_FROM, "A very long letter", age=60), "truncated": True,
                 "characters": 20000}
-        picture = inbound(3, IPHONE, REPLY_FROM, "", age=30)
-        self.hold(gone, long, picture)
+        blank = inbound(3, IPHONE, REPLY_FROM, " \n ", age=30)      # a space is enough for one to arrive
+        self.hold(gone, long, blank)
         lines = self.imessage("list", IPHONE).stdout.splitlines()[1:]
         self.assertRegex(lines[0], rf"inbound +\{REPLY_FROM} +received +\(no text\)$")
         self.assertRegex(lines[1], r"received +A very long letter \(cut short: 20,000 characters\)$")
@@ -1017,8 +1079,13 @@ class Read(ImessageCase):
 
     def test_an_empty_history_says_so(self):
         r = self.imessage("list", IPHONE)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "No messages."))
+        self.assertEqual((r.returncode, r.stdout.strip()),
+                         (0, f"No messages. `phone-harness cloud imessage status {IPHONE}` says whether "
+                             "iMessage is on for this phone."))
         self.assertEqual(json.loads(self.imessage("list", IPHONE, "--json").stdout), [])
+        # A read that was narrowed found nothing, which says nothing about the phone.
+        for narrowed in (["--inbound"], ["--since", "1765200000"]):
+            self.assertEqual(self.imessage("list", IPHONE, *narrowed).stdout.strip(), "No messages.")
 
 
 class Status(ImessageCase):
@@ -1062,6 +1129,60 @@ class Status(ImessageCase):
         self.assertEqual(json.loads(r.stdout), json.loads(json.dumps(FakeApi.settings[IPHONE])))
         self.assertEqual(self.imessage("status", IPHONE, "--url", WEBHOOK).returncode, 1)
         self.assertEqual(self.asked("PUT", "/imessage"), [])
+
+
+class SwitchedOff(ImessageCase):
+    """Phone Harness has not switched iMessage on for the phone. Only a send
+    and a setup are refused: its status and its history answer, as what they are."""
+
+    def setUp(self):
+        super().setUp()
+        FakeApi.settings[IPHONE] = switched_off(IPHONE)
+
+    def test_status_says_so_as_the_state_and_is_not_an_error(self):
+        r = self.imessage("status", IPHONE)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout.splitlines()[:4], [
+            f"iMessage on your iPhone, {LABEL} ({IPHONE}): not_enabled",
+            "               iMessage is not switched on for this phone.",
+            "  setup        not run yet",
+            "  sends        0 of 1,000 in the last 24 hours; at most 30 a minute to one recipient"])
+        self.assertNotIn(MARK, r.stdout)
+        as_json = self.imessage("status", IPHONE, "--json")
+        self.assertEqual((as_json.returncode, as_json.stderr), (0, ""))
+        self.assertEqual((json.loads(as_json.stdout)["state"], json.loads(as_json.stdout)["enabled"]),
+                         ("not_enabled", False))
+
+    def test_list_is_an_empty_history_and_is_not_an_error(self):
+        self.hold(inbound(1, IPHONE, REPLY_FROM, REPLY, age=30))    # whatever the service holds
+        r = self.imessage("list", "ios")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout.strip(), f"No messages. `phone-harness cloud imessage status {IPHONE}` says "
+                                           "whether iMessage is on for this phone.")
+        as_json = self.imessage("list", IPHONE, "--json", "--inbound")
+        self.assertEqual((as_json.returncode, as_json.stderr, json.loads(as_json.stdout)), (0, "", []))
+
+    def test_a_script_reads_an_empty_history_too(self):
+        self.start()
+        r = self.script("print(list_imessages())\n")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "[]"), r.stderr)
+
+    def test_the_webhook_can_be_set_before_the_switch_is_on(self):
+        r = self.imessage("webhook", IPHONE, "--url", WEBHOOK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"  webhook      {WEBHOOK} (signing secret set)", r.stdout)
+        self.assertEqual(FakeApi.settings[IPHONE]["state"], "not_enabled")
+
+    def test_only_a_send_and_a_setup_are_refused(self):
+        for verb, words in (("send", [NUMBER, SENTENCE]), ("setup", [])):
+            r = self.imessage(verb, IPHONE, *words)
+            self.assertEqual(r.returncode, 1, verb)
+            self.assertIn("iMessage is not switched on for this iPhone.", r.stderr)
+            self.assertIn("Phone Harness switches iMessage on for a phone; it cannot be switched on from here.",
+                          r.stderr)
+            self.assertNotIn("isn't enabled for phones", r.stderr)
+        self.assertIn("Nothing was sent.", self.imessage("send", IPHONE, NUMBER, SENTENCE).stderr)
+        self.assertEqual(FakeApi.history[IPHONE], [])
 
 
 class Webhook(ImessageCase):
@@ -1153,10 +1274,17 @@ class Helpers(ImessageCase):
         r = self.script(f"m = send_imessage({NUMBER!r}, {SENTENCE!r})\nprint(m['status'], m['reason'])\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), [
-            "iMessage failed: the phone stopped to ask for a permission, so nothing was sent "
-            "(setup_incomplete). Open the phone, choose Allow on what it asks, and send again; "
-            "`phone-harness cloud open` puts the phone in front of a person",
+            "iMessage failed: the phone stopped to ask a question before it took the message, so nothing was "
+            "sent and nothing will be (setup_incomplete). Answer it on the phone's screen (Allow, or Always "
+            "Allow), then send again; `phone-harness cloud open` puts the phone in front of a person",
             "failed setup_incomplete"])
+        FakeApi.outcome = ("sent", None)
+        sent = self.script(f"print(send_imessage({NUMBER!r}, {SENTENCE!r})['status'])\n")
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual(sent.stdout.splitlines(), [
+            "iMessage sent: the phone handed it to Messages, and its delivery was not seen within the wait. "
+            "That is not a failure, and it may well have been delivered: do not send it again to make sure",
+            "sent"])
         FakeApi.outcome = ("unknown", None)
         unknown = self.script(f"print(send_imessage({NUMBER!r}, {SENTENCE!r})['status'])\n")
         self.assertIn("iMessage unknown: the phone took the message and nothing more could be confirmed; "
@@ -1796,11 +1924,31 @@ class Docs(unittest.TestCase):
         for rule in (
                 "iMessage only", "no SMS", "Text only", "one recipient",
                 "Phone Harness switches iMessage on for a phone",
+                # With the switch off only a send and a setup are refused.
+                "a send or a setup answers `imessage_not_enabled`, while `status` answers `not_enabled` and "
+                "the history reads as empty; neither of those is an error",
                 "phone-harness cloud imessage setup DEVICE",
-                "**Only `delivered` is delivered.**",
+                "takes about five seconds (up to about half a minute when the phone does not answer)",
+                "it waits for somebody to answer a question iOS may ask on the phone's screen",
+                # What is on a phone is Phone Harness's to put there.
+                "the shortcuts PH Send, PH Setup and PH Receive, and the Messages automation PH Hook",
+                "Nobody builds them", "never try to build them",
+                "Only `delivered` was seen to arrive, and `sent` is not a failure",
+                "Never send a `sent` message again to make sure",
+                "a text this phone has sent before, to anybody",
+                "the first send on a phone",
+                "Still going", "a request repeated while the first is still in flight",
                 "`unknown`", "never send it again blindly",
-                "`setup_incomplete`",
-                "Five failed sends in a row pause the phone",
+                "`not_imessage` (Messages said Not Delivered and the conversation is a text-message one",
+                "`shortcut_failed` (the phone's host could not start the shortcut; nothing was sent)",
+                "`setup_incomplete` (the phone stopped to ask a question before it took the message; nothing "
+                "was sent and nothing will be",
+                "Five failed sends in a row, of any reason, pause the phone",
+                # Which replies arrive, and when.
+                "a space, a vowel (a e i o u y, either case, with or without an accent) or a digit",
+                'a lone "Hmm" or "k", an emoji or a picture by itself never shows up',
+                "one missing short reply does not mean nobody answered",
+                "about 3 seconds after it reaches the phone", "allow a few seconds and read again",
                 "takes the phone's screen for a few seconds and leaves it on the Home Screen",
                 "do not drive that phone until the send returns",
                 "`--wait 0`", "leaves the conversation on screen",
@@ -1820,6 +1968,22 @@ class Docs(unittest.TestCase):
             self.assertIn(f"`{status}`", section)
         for reason in imessage.REASONS:
             self.assertIn(f"`{reason}`", section)
+        self.assertNotIn('has `text` `""`', section)         # a message with no text does not arrive
+
+    def test_nothing_tells_anybody_to_build_a_shortcut(self):
+        """Phone Harness puts the shortcuts and the automation on a phone."""
+        skill = run._skill_text()
+        says = [skill.split("\n### iMessage on a cloud iPhone\n", 1)[1].split("\n## ", 1)[0],
+                *(line for line in skill.splitlines() if line.startswith(("- `send_imessage(", "- `list_imessages("))),
+                cloud.CLI_USAGE, cloud.IMESSAGE_USAGE,
+                cloud._cloud_parsers()["imessage"].format_help(),
+                (ROOT / "setup" / "api.md").read_text(encoding="utf-8"),
+                (ROOT / "install.md").read_text(encoding="utf-8"),
+                *imessage.STATUS.values(), *imessage.REASONS.values(), *imessage.REMEDIES.values()]
+        told = re.compile(r"\b(build|create|install|record)(s|ing)?\b[^.]{0,60}\bshortcuts?\b", re.IGNORECASE)
+        for text in says:
+            self.assertIsNone(told.search(" ".join(text.split())))
+        self.assertTrue(told.search("Open the Shortcuts app and create a shortcut named PH Send."))
 
     def test_the_usage_text_and_the_guides_name_the_verbs(self):
         for verb in cloud._IMESSAGE_FLAGS:
@@ -1829,7 +1993,10 @@ class Docs(unittest.TestCase):
         for rule in ("$API/me/devices/ID/imessage/setup", "$API/me/devices/ID/imessage/messages",
                      '{"to":"+14155550123","text":"On my way","wait_seconds":8}',
                      '{"op":"imessage.send","kw":{"to":"+14155550123","text":"On my way","wait_seconds":8}}',
-                     "Only `delivered` is delivered", "`unknown` may or may not have gone, so never send it again "
+                     "Only `delivered` was seen to arrive", "so never send it again to make sure",
+                     "allow it 60 seconds", "the repeat answers `queued` or `sending`",
+                     'the status route answers `"state": "not_enabled"` and the history is an empty list',
+                     "`unknown` may or may not have gone, so never send it again "
                      "blindly", "leaves it on the Home Screen, so do not drive that phone until it answers",
                      '`"wait_seconds":0` answers at once and leaves the conversation on screen',
                      "The same `Idempotency-Key` with the same body answers with the first message",
@@ -1839,7 +2006,8 @@ class Docs(unittest.TestCase):
         install = " ".join((ROOT / "install.md").read_text(encoding="utf-8").split())
         for rule in ("phone-harness cloud imessage setup DEVICE", "phone-harness cloud imessage send DEVICE TO TEXT",
                      "phone-harness cloud imessage list DEVICE", "`send_imessage(to, text)`", "`list_imessages()`",
-                     "text only, one recipient, no SMS", "Only a status of `delivered` is delivered"):
+                     "text only, one recipient, no SMS", "Only a status of `delivered` was seen to arrive",
+                     "`sent` is not a failure: never send it again to make sure"):
             self.assertIn(rule, install)
 
 

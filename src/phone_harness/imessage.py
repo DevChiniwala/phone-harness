@@ -3,21 +3,33 @@ and the `send_imessage` / `list_imessages` helpers.
 
 Phone Harness Cloud sends an iMessage from a cloud iPhone and keeps what that
 phone sends and receives. It is iMessage only, with no SMS: one recipient,
-plain text. Phone Harness switches it on for a phone; nothing here can. Then
-setup is run once, which pairs the phone with the service.
+plain text. Phone Harness switches it on for a phone and puts on the phone
+what it needs (the shortcuts PH Send, PH Setup and PH Receive, and the
+Messages automation PH Hook). Nothing here does either, and nobody builds
+them. Then setup is run once, which pairs the phone with the service.
 
 setup      pair the phone with the service. It needs a running session, takes
-           a few seconds and leaves the phone on its Home Screen.
+           about five seconds (up to about half a minute when the phone does
+           not answer) and leaves the phone on its Home Screen. While it runs
+           it waits for somebody to answer a question iOS may ask on the
+           phone's screen.
 send       one text to one phone number or email address. The answer is a
-           message, and its `status` says what became of it. Only `delivered`
-           is delivered: `sent` reached Messages and was not seen to arrive,
-           and `unknown` may or may not have gone, so it is never sent again
-           blindly. A send takes the phone's screen for a few seconds. With a
-           wait it ends on the Home Screen; with none, on the conversation.
+           message, and its `status` says what became of it. `delivered` was
+           seen to arrive. `sent` reached Messages and its delivery was not
+           seen: that is not a failure, it may well have arrived, and it is
+           never sent again to make sure. `unknown` may or may not have gone,
+           so it is never sent again blindly. `queued` and `sending` are
+           still going. A send takes the phone's screen for a few seconds.
+           With a wait it ends on the Home Screen; with none, on the
+           conversation.
 messages   the phone's history, newest first: what went through the API, and
            what has arrived since setup. A reply is an inbound message. One
            with `own` true is this phone's own message coming back to it.
+           Not every message arrives: iOS reports one whose text holds a
+           space, a vowel or a digit. A phone that iMessage is not on for
+           has an empty history, and that is not an error.
 status     whether iMessage is on for the phone, with its caps and its use.
+           A phone it is not on for says so as its state, `not_enabled`.
 configure  where inbound messages are POSTed (the webhook).
 
 A command names its phone, so it uses the device routes
@@ -45,34 +57,42 @@ MAX_WAIT = 30           # seconds the API will watch for what became of one
 DEFAULT_WAIT = 8
 PAGE = 100              # the most messages one read returns
 ANSWER_MARGIN = 45      # seconds past the wait before an answer is given up on
-SETUP_TIMEOUT = 60      # setup takes a few seconds, and about 20 when the phone does not answer
+SETUP_TIMEOUT = 60      # setup takes about five seconds, and about 30 when the phone does not answer
 BUSY_WAIT = 2           # seconds to wait out `imessage_busy` when the API names none
 BUSY_WAIT_MOST = 10     # and the longest it is waited out; past that it is the caller's to retry
 
-# What a message's `status` means. Only the first is a delivery.
+# What a message's `status` means. Only the first was seen to arrive. `sent`
+# is not a failure: a delivery is only said of what was seen, so a text this
+# phone has sent before (an older copy of it can have Delivered under it) and
+# the first send on a phone can stay `sent` and have arrived all the same.
+# `queued` and `sending` are still going: the answer to a short wait, and to a
+# request repeated under its Idempotency-Key while the first is in flight.
 STATUS = {
     "delivered": "Messages showed Delivered, or a read receipt, under it",
-    "sent": ("the phone handed it to Messages and no Delivered was seen within the wait; the other "
-             "phone may be off, and this is not updated later"),
+    "sent": ("the phone handed it to Messages, and its delivery was not seen within the wait. That is "
+             "not a failure, and it may well have been delivered: do not send it again to make sure"),
     "failed": "it did not go",
     "unknown": ("the phone took the message and nothing more could be confirmed; do not send it "
                 "again blindly"),
-    "queued": "the phone has been asked and has not picked it up yet",
-    "sending": "the phone has picked it up and has not finished",
+    "queued": "still going; the phone has been asked and has not picked the message up yet",
+    "sending": "still going; the phone has picked the message up and has not finished",
 }
 # Why a `failed` one did not go. A reason that is not here is still a failure.
+# The shortcuts are Phone Harness's to put on a phone; nobody builds them.
 REASONS = {
-    "not_imessage": "the recipient is not on iMessage",
+    "not_imessage": ("Messages said Not Delivered and the conversation is a text-message one, so the "
+                     "recipient is not on iMessage"),
     "not_delivered": "Messages said Not Delivered",
-    "phone_did_not_respond": ("the phone never picked the message up: asleep past waking, offline, or "
-                              "its shortcut is missing"),
-    "shortcut_failed": "the phone could not run the shortcut",
-    "setup_incomplete": "the phone stopped to ask for a permission, so nothing was sent",
+    "phone_did_not_respond": ("the phone never picked the message up (asleep past waking, offline, or "
+                              "without the shortcut Phone Harness puts on it), so nothing was sent"),
+    "shortcut_failed": "the phone's host could not start the shortcut, so nothing was sent",
+    "setup_incomplete": ("the phone stopped to ask a question before it took the message, so nothing "
+                         "was sent and nothing will be"),
     "phone_needs_update": "the phone's host software is too old",
 }
 # What to do about one, where there is something to do.
 REMEDIES = {
-    "setup_incomplete": ("Open the phone, choose Allow on what it asks, and send again; "
+    "setup_incomplete": ("Answer it on the phone's screen (Allow, or Always Allow), then send again; "
                          "`phone-harness cloud open` puts the phone in front of a person"),
 }
 # The caps on a phone, by the name a 429 gives the one that was hit.
@@ -112,7 +132,7 @@ class ImessageError(RuntimeError):
 def outcome(message):
     """What became of a sent message: its status, then what that means, and
     what to do about a failure that has a remedy. Only `delivered` says that
-    it arrived."""
+    it was seen to arrive, and `sent` says not to send it again."""
     status, reason = message.get("status"), message.get("reason")
     if status == "failed":
         return (f"failed: {REASONS.get(reason, STATUS['failed'])}" + (f" ({reason})" if reason else "")
@@ -292,11 +312,12 @@ def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
 
     `key` is the request's Idempotency-Key. The API answers a second request
     under the same key and body with the first message and sends nothing, so
-    an answer that is lost is asked for again under it, once. A service that
-    is busy is waited out and asked once more. ImessageError when the API
-    refuses, and then nothing was sent; ImessageError `unconfirmed` when no
-    answer says whether it went, which a refusal that comes after a lost
-    answer does not say either."""
+    an answer that is lost is asked for again under it, once. While the first
+    request is still going, that answer is the message as it stands, `queued`
+    or `sending`, which is no failure. A service that is busy is waited out
+    and asked once more. ImessageError when the API refuses, and then nothing
+    was sent; ImessageError `unconfirmed` when no answer says whether it went,
+    which a refusal that comes after a lost answer does not say either."""
     with _noted("send", via="command", characters=_characters(text)) as facts:
         to, text, wait = _checked(to, text, wait)
         facts["wait_seconds"] = wait
@@ -324,8 +345,11 @@ def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
         except ImessageError as e:
             if not lost:
                 raise
-            # A refusal says its own request sent nothing. It does not say that
-            # of the request before it, which was never answered.
+            # A refusal says its own request sent nothing. The API looks a
+            # repeat up before it checks anything, but a refusal does not say
+            # that it could (a service in trouble, which is when answers are
+            # lost, can refuse first). So it does not speak for the request
+            # before it, which was never answered.
             raise _unconfirmed("An answer to this send was lost, and asking again was refused "
                                f"({e.code or f'HTTP {e.status}'})", device_id) from None
         message = _message(answer, device_id)
@@ -365,7 +389,8 @@ def _read(device_id, limit, query):
 def messages(device_id, limit=20, direction=None, since=None):
     """The history of the iPhone `device_id`, newest first: at most `limit`
     messages. `direction` is "inbound" or "outbound"; `since` is Unix seconds,
-    and only messages made after it are returned."""
+    and only messages made after it are returned. A phone that iMessage is
+    not on for answers too, with an empty history."""
     with _noted("list", via="command") as facts:
         limit, query = _listing(limit, direction, since)
         found = _read(device_id, limit, query)
@@ -381,7 +406,8 @@ def _settings(answer):
 
 def status(device_id):
     """Whether iMessage is on for the iPhone `device_id`, with its webhook, its
-    caps and its use: the API's status object."""
+    caps and its use: the API's status object. A phone it is not on for
+    answers too: its `state` is `not_enabled`, and `detail` says so."""
     with _noted("status", via="command") as facts:
         answer = _settings(_ask("GET", "", device=device_id))
         facts["state"] = answer["state"]
@@ -391,9 +417,12 @@ def status(device_id):
 def setup(device_id):
     """Pair the iPhone `device_id` with the service: run once before the first
     send, and again whenever a send says setup is needed. -> the status
-    object. It needs a running session on the phone and leaves the phone on
-    its Home Screen. ImessageError `imessage_needs_setup` when the phone did
-    not finish; its text is the API's, and says what to do on the phone."""
+    object. It needs a running session on the phone, takes about five seconds
+    and leaves the phone on its Home Screen. It can take about half a minute:
+    that long it waits for a phone that does not answer, and for somebody to
+    answer a question iOS may ask on the phone's screen. ImessageError
+    `imessage_needs_setup` when the phone did not finish; its text is the
+    API's own sentence, which says why."""
     with _noted("setup", via="command") as facts:
         answer = _settings(_ask("POST", "/setup", device=device_id, pairing=True, timeout=SETUP_TIMEOUT))
         facts["state"] = answer["state"]

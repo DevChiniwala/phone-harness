@@ -98,8 +98,9 @@ That reaches the default phone. If it fails, use the sections below.
   text only, one recipient, no SMS. `phone-harness cloud imessage list DEVICE`
   reads what the phone sent and received, and `status` and `webhook` are
   beside them. In a script the helpers are `send_imessage(to, text)` and
-  `list_imessages()`. Only a status of `delivered` is delivered. The rules
-  are **iMessage on a cloud iPhone** in the skill.
+  `list_imessages()`. Only a status of `delivered` was seen to arrive, and
+  `sent` is not a failure: never send it again to make sure. The rules are
+  **iMessage on a cloud iPhone** in the skill.
 
 No uv? `pip install phone-harness` works too. Upgrade that install with
 `pip install -U phone-harness` (what `phone-harness update` prints for it).
@@ -170,7 +171,8 @@ local check fails it also points at the cloud. Common ones:
   do. `imessage_not_enabled` is Phone Harness's to switch on;
   `imessage_needs_setup` means run `phone-harness cloud imessage setup DEVICE`;
   `phone-harness cloud imessage status DEVICE` shows a pause, the caps and
-  the use.
+  the use. A setup that says the phone's shortcuts are missing is Phone
+  Harness's to fix: nobody builds them.
 - **Android — the tree is unavailable on some screen**: that screen never goes
   idle (something animates), so `uiautomator` refuses; read `screenshot()`
   instead or move to a screen that settles.
