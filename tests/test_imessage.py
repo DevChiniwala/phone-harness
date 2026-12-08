@@ -1950,7 +1950,7 @@ class Docs(unittest.TestCase):
                 'a lone "Hmm" or "k", an emoji or a picture by itself never shows up',
                 "neither does text of any length in a language written without spaces, such as Chinese, "
                 "Japanese or Thai, unless it holds one of those",
-                "one missing short reply does not mean nobody answered",
+                "one missing reply does not mean nobody answered",
                 "about 3 seconds after it reaches the phone", "allow a few seconds and read again",
                 "takes the phone's screen for a few seconds and leaves it on the Home Screen",
                 "do not drive that phone until the send returns",

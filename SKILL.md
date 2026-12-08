@@ -501,7 +501,7 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   an emoji or a picture by itself never shows up, and neither does
   text of any length in a language written without spaces, such as
   Chinese, Japanese or Thai, unless it holds one of those. So
-  one missing short reply does not mean nobody answered. A reply is recorded
+  one missing reply does not mean nobody answered. A reply is recorded
   about 3 seconds after it reaches the phone: when polling for one, allow a
   few seconds and read again. `since=` takes Unix seconds and returns only
   messages made after it, so keep the newest `created_at` seen and pass it
