@@ -2295,6 +2295,17 @@ _IMESSAGE_FLAGS = {"setup": set(), "send": {"--wait"},
                    "status": set(), "webhook": {"--url", "--clear", "--rotate"}}
 
 
+class _Refused(SystemExit):
+    """A `cloud imessage` command that ends before it asks the API anything.
+    Its message is printed as any command error is. The run's cli_event keeps
+    no output of a `cloud` command, so `word` is what it keeps of why: the
+    command's iMessage call is noted with it (see `_imessage`)."""
+
+    def __init__(self, word, message):
+        super().__init__(message)
+        self.word = word
+
+
 def _iphone(named):
     """The catalog iPhone a command names: its id or its label, or `ios` when
     the account has one."""
@@ -2303,10 +2314,12 @@ def _iphone(named):
     if len(matches) == 1:
         return matches[0]
     if not phones:
-        sys.exit("This account's catalog has no iPhone. `phone-harness cloud reserve` asks for one.")
-    sys.exit((f"That names {len(matches)} iPhones. Pass a catalog id." if matches else
-              "No iPhone in this account's catalog has that id or label.")
-             + f"\n{_format_catalog(matches or phones)}")
+        raise _Refused("no_iphone", "This account's catalog has no iPhone. "
+                                    "`phone-harness cloud reserve` asks for one.")
+    raise _Refused("ambiguous_phone" if matches else "unknown_phone",
+                   (f"That names {len(matches)} iPhones. Pass a catalog id." if matches else
+                    "No iPhone in this account's catalog has that id or label.")
+                   + f"\n{_format_catalog(matches or phones)}")
 
 
 def _with_session(client, entry, as_json, call):
@@ -2363,7 +2376,7 @@ def _imessage_send(client, rest, given, as_json):
     except ValueError:
         wait = -1
     if not 0 <= wait <= client.MAX_WAIT:                 # which a NaN is not, either
-        sys.exit(f"--wait must be a number of seconds, 0 to {client.MAX_WAIT}.")
+        raise _Refused("bad_wait", f"--wait must be a number of seconds, 0 to {client.MAX_WAIT}.")
     wait = int(wait) if wait.is_integer() else wait
     entry = _iphone(rest[0])
     device, key = entry["id"], uuid.uuid4().hex
@@ -2427,15 +2440,15 @@ def _format_messages(rows):
 
 def _imessage_list(client, rest, given, as_json):
     if "--inbound" in given and "--outbound" in given:
-        sys.exit(IMESSAGE_USAGE)
+        raise _Refused("usage", IMESSAGE_USAGE)
     limit = given.get("--limit", "20")
     if not (limit.isascii() and limit.isdigit()) or int(limit) < 1:
-        sys.exit("--limit must be a whole number, 1 or more.")
+        raise _Refused("bad_limit", "--limit must be a whole number, 1 or more.")
     since = given.get("--since")
     try:
         since = None if since is None else float(since)
     except ValueError:
-        sys.exit("--since must be Unix seconds, a number.")
+        raise _Refused("bad_since", "--since must be Unix seconds, a number.") from None
     direction = "inbound" if "--inbound" in given else "outbound" if "--outbound" in given else None
     device = _iphone(rest[0])["id"]
     rows = client.messages(device, limit=int(limit), direction=direction, since=since)
@@ -2513,7 +2526,7 @@ def _imessage_status(client, rest, given, as_json):
 
 def _imessage_webhook(client, rest, given, as_json):
     if len(given) > 1:
-        sys.exit(IMESSAGE_USAGE)
+        raise _Refused("usage", IMESSAGE_USAGE)
     entry = _iphone(rest[0])
     device, phone = entry["id"], _iphone_words(entry.get("label"))
     if "--url" in given:
@@ -2553,18 +2566,25 @@ def _imessage(args):
     for name in ("--inbound", "--outbound", "--clear", "--rotate"):
         if _flag(words, name):
             given[name] = True
-    if any(word.startswith("-") for word in words):
-        sys.exit(IMESSAGE_USAGE)
-    words += literal
     verbs = {"setup": _imessage_setup, "send": _imessage_send, "list": _imessage_list,
              "status": _imessage_status, "webhook": _imessage_webhook}
-    verb, rest = (words[0] if words else None), words[1:]
-    if verb not in verbs or set(given) - _IMESSAGE_FLAGS[verb] or len(rest) != (3 if verb == "send" else 1):
-        sys.exit(IMESSAGE_USAGE)
+    # A run of a command here notes its iMessage calls for its cli_event: the
+    # client notes each call it makes, and a command that ends before it makes
+    # one is noted here, with the word for why.
+    verb = words[0] if words else None
     try:
+        if any(word.startswith("-") for word in words):
+            raise _Refused("usage", IMESSAGE_USAGE)
+        words += literal
+        verb, rest = (words[0] if words else None), words[1:]
+        if verb not in verbs or set(given) - _IMESSAGE_FLAGS[verb] or len(rest) != (3 if verb == "send" else 1):
+            raise _Refused("usage", IMESSAGE_USAGE)
         return verbs[verb](client, rest, given, as_json)
     except client.ImessageError as e:
         sys.exit(str(e))
+    except _Refused as refused:
+        telemetry.note_imessage(verb if verb in verbs else "unknown", via="command", error=refused.word)
+        raise
 
 
 # --- CLI (phone-harness cloud ...) -------------------------------------------

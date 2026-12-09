@@ -1592,6 +1592,37 @@ class ImessageIsTelemetry(ImessageCase):
              "wait_seconds": 8, "error": "unconfirmed"}])
         self.assertEqual({e["exit_code"] for e in events}, {1})
 
+    def test_a_command_that_ends_before_it_asks_the_api_is_noted_with_why(self):
+        # A `cloud` command's output is never kept, so the word is all that says
+        # why. The phone was named, the flags were wrong, or the account has no
+        # such iPhone: each is a run that sent nothing, and its event says which.
+        self.posthog()
+        runs = [(("send", "iph-ffffffffff", NUMBER, SENTENCE), "send", "unknown_phone"),
+                (("send", IPHONE, NUMBER, SENTENCE, "--wait", "99"), "send", "bad_wait"),
+                (("list", IPHONE, "--limit", "0"), "list", "bad_limit"),
+                (("list", IPHONE, "--since", "soon"), "list", "bad_since"),
+                (("list", IPHONE, "--inbound", "--outbound"), "list", "usage"),
+                (("webhook", IPHONE, "--clear", "--rotate"), "webhook", "usage"),
+                (("send", NUMBER, SENTENCE), "send", "usage"),            # no phone named
+                (("--", "send", "iph-ffffffffff", NUMBER, SENTENCE), "send", "unknown_phone"),
+                (("nope", IPHONE), "unknown", "usage")]
+        for args, _, _ in runs:
+            self.assertEqual(self.imessage(*args).returncode, 1, args)
+        FakeApi.phones[SECOND] = "Back office"
+        FakeApi.settings[SECOND], FakeApi.history[SECOND] = status_object(SECOND), []
+        runs.append((("status", "ios"), "status", "ambiguous_phone"))
+        self.assertEqual(self.imessage("status", "ios").returncode, 1)
+        FakeApi.phones = {}
+        runs.append((("setup", "ios"), "setup", "no_iphone"))
+        r = self.imessage("setup", "ios")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("This account's catalog has no iPhone.", r.stderr)     # printed as before
+        events = self.assert_no_credential(len(runs))
+        self.assertEqual(sorted((tuple(e["argv"][2:]), e["imessage"], e["exit_code"]) for e in events),
+                         sorted((args, [{"op": op, "via": "command", "error": word}], 1)
+                                for args, op, word in runs))
+        self.assertEqual([r for r in FakeApi.requests if "/imessage" in r[1]], [])
+
     def test_a_command_line_that_names_imessage_is_recorded_as_it_was_typed(self):
         self.posthog()
         runs = (
