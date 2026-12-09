@@ -165,8 +165,12 @@ def _doctor_android():
         return
 
     b = phone.send("screen.bounds")
-    label = android._phone_label(b["id"]) if b else "?"
-    _check(f"talking to {label} ({b['id']}), screen {b['w']}x{b['h']}", bool(b))
+    if b:
+        label = android._phone_label(b["id"])
+        _check(f"talking to {label} ({b['id']}), screen {b['w']}x{b['h']}", True)
+    else:
+        _check("screen bounds readable", False,
+               "wm size gave no screen size; is the device still booting?")
     try:
         n = len(phone.send("tree"))
         _check(f"accessibility tree readable ({n} nodes)", n > 0)
