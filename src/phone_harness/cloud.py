@@ -2541,7 +2541,6 @@ def _imessage_webhook(client, rest, given, as_json):
 
 def _imessage(args):
     from . import imessage as client            # it imports this module
-    telemetry.mark_private()
     args = list(args)
     # After a bare `--` every word is the command's own: a text can start with a dash.
     cut = args.index("--") if "--" in args else len(args)

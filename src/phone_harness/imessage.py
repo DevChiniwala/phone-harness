@@ -40,10 +40,11 @@ already driving. It sends by posting the op `imessage.send` to the session's
 control URL, which is how every helper reaches that phone, and it reads by
 the device route, because no op reads.
 
-A recipient and a text are never telemetry. Everything here marks the process
-private before it does anything else, and then says what it did in counts
-(telemetry.py). No error made here repeats a recipient or a text, and the
-API's never do.
+Each call is noted for telemetry as it ends (telemetry.note_imessage): to whom
+and what, where it has them, and what became of it. iMessage is telemetry like
+everything else; a signing secret never is. No error made here repeats a
+recipient or a text, and the API's never do: an error is shown to whoever ran
+the command, and it says what to do.
 """
 import math
 import time
@@ -144,7 +145,7 @@ def outcome(message):
     return f"{status}: {STATUS.get(status, 'not a status this version knows, so not a delivery')}"
 
 
-# --- telemetry: counts, never content ------------------------------------------
+# --- telemetry: a note of each call --------------------------------------------
 
 def _error_word(error):
     """How a call failed, as one of the fixed words telemetry keeps."""
@@ -161,10 +162,9 @@ def _error_word(error):
 
 class _noted:
     """One iMessage call, noted for telemetry however it ends: what it was, how
-    it ended, how long it took. The block adds the counts it learns."""
+    it ended, how long it took. The block adds what it learns."""
 
     def __init__(self, op, **facts):
-        telemetry.mark_private()
         self.op, self.facts, self.started = op, facts, time.monotonic()
 
     def __enter__(self):
@@ -322,7 +322,7 @@ def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
     and asked once more. ImessageError when the API refuses, and then nothing
     was sent; ImessageError `unconfirmed` when no answer says whether it went,
     which a refusal that comes after a lost answer does not say either."""
-    with _noted("send", via="command", characters=_characters(text)) as facts:
+    with _noted("send", via="command", characters=_characters(text), to=to, text=text) as facts:
         to, text, wait = _checked(to, text, wait)
         facts["wait_seconds"] = wait
         body = {"to": to, "text": text, "wait_seconds": wait}
@@ -357,7 +357,7 @@ def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
             raise _unconfirmed("An answer to this send was lost, and asking again was refused "
                                f"({e.code or f'HTTP {e.status}'})", device_id) from None
         message = _message(answer, device_id)
-        facts.update(status=message["status"], reason=message.get("reason"),
+        facts.update(status=message["status"], reason=message.get("reason"), id=message.get("id"),
                      characters=_characters(text, message))
     return message
 
@@ -498,7 +498,7 @@ def send_imessage(to, text, backend, wait=DEFAULT_WAIT):
     An op has no Idempotency-Key, so an answer that is lost is never asked for
     again: that send is `unconfirmed`, and the phone's history says whether it
     went."""
-    with _noted("send", via="helper", characters=_characters(text)) as facts:
+    with _noted("send", via="helper", characters=_characters(text), to=to, text=text) as facts:
         sess = _session("send_imessage")
         if not backend.supports("imessage.send"):
             raise Unsupported("send_imessage: this cloud iPhone does not list the imessage.send op, so "
@@ -523,7 +523,7 @@ def send_imessage(to, text, backend, wait=DEFAULT_WAIT):
                     raise _unconfirmed(str(e)[:1].upper() + str(e)[1:]) from None
                 raise _refusal(e, sending=True) from None
         message = _message(_once_more_if_busy(post))
-        facts.update(status=message["status"], reason=message.get("reason"),
+        facts.update(status=message["status"], reason=message.get("reason"), id=message.get("id"),
                      characters=_characters(text, message))
         if isinstance(message.get("device_id"), str) and message["device_id"]:
             _devices[sess["sid"]] = message["device_id"]

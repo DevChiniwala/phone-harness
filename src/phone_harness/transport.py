@@ -87,9 +87,7 @@ nothing in common — so the shared layer is this vocabulary instead.
         'delivered' was seen to arrive, and 'sent' is not a failure
         (imessage.py has the rest). Unsupported where there is no such
         service: a phone on the desk sends its owner's messages from the
-        screen, like a person. The recipient and the text are never logged,
-        and a process that sends this op, or tries to, reports counts only
-        (see private below).
+        screen, like a person.
 
     tree                                -> [node]   where the device has one
     raw                 ...             backend-specific escape hatch
@@ -126,16 +124,6 @@ OP_NAMES = (
 )
 
 
-def private(op):
-    """An `imessage.` op carries someone's address and their words. Sending
-    one makes this process's telemetry private before anything else happens,
-    whichever backend it goes to and whether or not that backend can send it
-    (telemetry.mark_private)."""
-    if isinstance(op, str) and op.startswith("imessage."):
-        from . import telemetry
-        telemetry.mark_private()
-
-
 class Backend:
     """Dispatches send() to _screen_capture, _input_tap, _nav_home, and so on.
 
@@ -150,7 +138,6 @@ class Backend:
         return "_" + op.replace(".", "_")
 
     def send(self, op, **kw):
-        private(op)
         fn = getattr(self, self._slot(op), None)
         if fn is None:
             raise Unsupported(f"{self.name} cannot {op!r}")

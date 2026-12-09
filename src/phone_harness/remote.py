@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 from . import telemetry
-from .transport import Backend, Unsupported, private
+from .transport import Backend, Unsupported
 
 USER_AGENT = "phone-harness-cli"
 
@@ -192,7 +192,6 @@ class Remote(Backend):
         return op in self.LOCAL_OPS or op in self._known()
 
     def send(self, op, **kw):
-        private(op)
         if not self.supports(op):
             raise Unsupported(f"this cloud phone cannot {op!r}")
         fn = getattr(self, self._slot(op), None)

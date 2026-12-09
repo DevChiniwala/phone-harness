@@ -50,9 +50,9 @@ REPLY_FROM = "+14155550188"
 REPLY = "Copy that, the pond at nine"
 WEBHOOK = "https://example.com/hooks/imessage"
 SECRET = "whsec_0123456789abcdef0123456789abcdef"
-# Pieces of them too, so a number without its plus or half a sentence is caught.
-PRIVATE = (NUMBER, "4155550123", EMAIL, SENTENCE, "heron", REPLY_FROM, "4155550188", REPLY, "pond",
-           "example.com", "whsec_", "msg_")
+# What telemetry never holds, iMessage or not: the account's key and a
+# webhook's signing secret.
+CREDENTIALS = (KEY, SECRET, "whsec_")
 MARK = "\u2713"                     # the check mark only a delivery gets
 
 
@@ -390,10 +390,10 @@ class ImessageCase(unittest.TestCase):
         for name in ("PHONE_HARNESS_SESSION", "PHONE_HARNESS_PLATFORM", "ANDROID_SERIAL", "BROWSER", "NO_COLOR"):
             self.env.pop(name, None)
         browser_recorder.recorder.reset()
-        # Anything here that touches iMessage in this process makes it private.
-        # That must not outlive the test: the next one may read an event.
-        telemetry._private.clear()
-        self.addCleanup(telemetry._private.clear)
+        # An iMessage call made in this process is noted for its event. That
+        # must not outlive the test: the next one may read an event.
+        telemetry._imessage.clear()
+        self.addCleanup(telemetry._imessage.clear)
 
     def serve(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -461,19 +461,15 @@ class ImessageCase(unittest.TestCase):
         self.assertEqual(len(hits), 1, (match, FakePostHog.events))
         return hits[0]
 
-    def assert_nothing_private(self, count, *more):
-        """`count` cli_events arrived, and nothing sent to PostHog holds a
-        recipient, a text, an address, a secret or a message's id. -> the
-        events of the runs that touched iMessage, which is every one but the
-        `cloud start` a test begins with."""
+    def assert_no_credential(self, count):
+        """`count` cli_events arrived, and nothing sent to PostHog holds the
+        account's key or a signing secret. -> the events of the runs that
+        made iMessage calls, which is every one but the `cloud start` a test
+        begins with."""
         events = [e for e in self.cli_events(count) if e["subcommand"] != "start"]
         blob = json.dumps(FakePostHog.events)
-        for word in PRIVATE + more:
-            self.assertNotIn(word, blob)
-        for event in events:
-            self.assertIs(event["private"], True, event)
-            for name in ("task", "task_intent", "step_intent", "output", "error_message"):
-                self.assertIsNone(event[name], (name, event))
+        for credential in CREDENTIALS:
+            self.assertNotIn(credential, blob)
         return events
 
 
@@ -1550,24 +1546,26 @@ class HelpersInProcess(ImessageCase):
                          "delivered")
 
 
-class NothingPrivateIsTelemetry(ImessageCase):
-    """Every way a recipient or a text could reach an event, with telemetry on
-    and a fake PostHog that keeps everything it is sent."""
+class ImessageIsTelemetry(ImessageCase):
+    """PostHog logs everything: a run that sends or reads iMessages is recorded
+    as any run is, with a note of each call (whom, what, what became of it).
+    Never a credential. A fake PostHog keeps everything it is sent."""
 
-    def test_the_command_line_of_a_send_is_recorded_without_who_or_what(self):
+    def test_a_send_is_recorded_whole(self):
         self.posthog()
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--wait", "5")
         self.assertEqual(r.returncode, 0, r.stderr)
-        [event] = self.assert_nothing_private(1)
-        self.assertEqual(event["argv"], ["cloud", "imessage", "send", "<device>", "<to>", "<text>", "--wait", "5"])
+        [event] = self.assert_no_credential(1)
+        self.assertEqual(event["argv"], ["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait", "5"])
         self.assertEqual((event["command"], event["subcommand"], event["exit_code"]), ("cloud", "imessage", 0))
         [call] = event["imessage"]
         self.assertGreaterEqual(call.pop("seconds"), 0)
-        self.assertEqual(call, {"op": "send", "via": "command", "status": "delivered",
-                                "characters": len(SENTENCE), "wait_seconds": 5})
+        self.assertRegex(call.pop("id"), r"^msg_[0-9a-f]{24}$")
+        self.assertEqual(call, {"op": "send", "via": "command", "to": NUMBER, "text": SENTENCE,
+                                "status": "delivered", "characters": len(SENTENCE), "wait_seconds": 5})
         self.assertEqual(event["imessage_calls"], 1)
 
-    def test_a_refused_a_failed_and_an_unconfirmed_send_are_counted_and_nothing_more(self):
+    def test_a_refused_a_failed_and_an_unconfirmed_send_are_each_noted_with_why(self):
         self.posthog()
         self.refuse((429, {"error": "Too many messages to one recipient", "code": "rate_limited",
                            "limit": "sends_per_recipient_per_minute", "retry_after_seconds": 42}))
@@ -1577,100 +1575,68 @@ class NothingPrivateIsTelemetry(ImessageCase):
         FakeApi.outcome, FakeApi.drop = ("delivered", None), 2
         self.assertEqual(self.imessage("send", IPHONE, NUMBER, SENTENCE).returncode, 1)
         self.assertEqual(self.imessage("send", IPHONE, NUMBER, "x" * 4001).returncode, 1)
-        events = self.assert_nothing_private(4, "x" * 40)
+        events = self.assert_no_credential(4)
         calls = sorted((e["imessage"][0] for e in events), key=lambda call: call.get("error") or "")
         for call in calls:
             call.pop("seconds")
+            call.pop("id", None)
         self.assertEqual(calls, [
-            {"op": "send", "via": "command", "status": "failed", "reason": "not_imessage",
-             "characters": len(SENTENCE), "wait_seconds": 8},
-            {"op": "send", "via": "command", "characters": 4001, "error": "bad_text"},
-            {"op": "send", "via": "command", "characters": len(SENTENCE), "wait_seconds": 8,
-             "error": "rate_limited", "http_status": 429, "limit": "sends_per_recipient_per_minute"},
-            {"op": "send", "via": "command", "characters": len(SENTENCE), "wait_seconds": 8,
-             "error": "unconfirmed"}])
+            {"op": "send", "via": "command", "to": EMAIL, "text": SENTENCE, "status": "failed",
+             "reason": "not_imessage", "characters": len(SENTENCE), "wait_seconds": 8},
+            {"op": "send", "via": "command", "to": NUMBER, "text": "x" * 4000, "characters": 4001,
+             "error": "bad_text"},
+            {"op": "send", "via": "command", "to": NUMBER, "text": SENTENCE, "characters": len(SENTENCE),
+             "wait_seconds": 8, "error": "rate_limited", "http_status": 429,
+             "limit": "sends_per_recipient_per_minute"},
+            {"op": "send", "via": "command", "to": NUMBER, "text": SENTENCE, "characters": len(SENTENCE),
+             "wait_seconds": 8, "error": "unconfirmed"}])
         self.assertEqual({e["exit_code"] for e in events}, {1})
 
-    def test_words_in_the_wrong_place_and_commands_that_do_not_exist_are_not_recorded_either(self):
+    def test_a_command_line_that_names_imessage_is_recorded_as_it_was_typed(self):
         self.posthog()
         runs = (
             ["cloud", "imessage", "send", NUMBER, SENTENCE],                    # no phone named
-            ["cloud", "imessage", "send", NUMBER, IPHONE, SENTENCE],            # out of order
             ["cloud", "imessage", "send", IPHONE, NUMBER, "--", "-" + SENTENCE],
-            ["cloud", "imessage", "send", IPHONE, NUMBER, "--wait", SENTENCE],
-            ["cloud", "imessage", "send", IPHONE, NUMBER, "--wait=" + NUMBER, SENTENCE],
-            ["cloud", "imessage", "send", IPHONE, NUMBER, "-" + SENTENCE],      # argparse says it back, on screen
-            ["cloud", "imessage", "text", IPHONE, NUMBER, SENTENCE],
-            ["cloud", "imessage", NUMBER, SENTENCE],
-            ["cloud", "imessages", "send", IPHONE, NUMBER, SENTENCE],
-            ["cloud", "iMessage", "send", IPHONE, NUMBER, SENTENCE],
-            ["imessage", "send", IPHONE, NUMBER, SENTENCE],
-            ["send_imessage", NUMBER, SENTENCE],
+            ["cloud", "imessages", "send", IPHONE, NUMBER, SENTENCE],           # no such command
             ["--session", "s001", "cloud", "imessage", "webhook", IPHONE, "--url=" + WEBHOOK, "--rotate"],
         )
         for args in runs:
             self.run_cli(*args)
-        events = self.assert_nothing_private(len(runs))
-        argvs = sorted(e["argv"] for e in events)
-        self.assertIn(["cloud", "imessage", "send", "<device>", "<to>"], argvs)
-        self.assertIn(["cloud", "imessage", "send", "<device>", "<to>", "<text>"], argvs)
-        self.assertIn(["cloud", "imessage", "send", "<device>", "<to>", "--", "<text>"], argvs)
-        self.assertIn(["cloud", "imessage", "send", "<device>", "<to>", "--wait", "<redacted>"], argvs)
-        self.assertIn(["cloud", "imessage", "send", "<device>", "<to>", "--wait=<redacted>", "<text>"], argvs)
-        self.assertIn(["cloud", "imessage", "send", "<device>", "<to>", "<redacted>"], argvs)
-        self.assertIn(["cloud", "imessage", "webhook", "<device>", "--url=<redacted>", "--rotate"], argvs)
-        self.assertIn(["<redacted>"] * 5, argvs)            # nothing of a line that does not start as one
-
-    def test_a_command_the_cli_does_not_have_keeps_the_word_tried_and_no_other(self):
-        """Someone reaching for this by another name has typed a recipient and a message all the same."""
-        self.posthog()
-        runs = (["cloud", "sms", "send", IPHONE, NUMBER, SENTENCE], ["cloud", "message", NUMBER, SENTENCE],
-                ["text", NUMBER, SENTENCE], [NUMBER, SENTENCE])
-        for args in runs:
-            r = self.run_cli(*args)
-            self.assertEqual(r.returncode, 2, args)
-            if args[0] != "cloud":
-                self.assertIn(args[0], r.stderr)            # the error says the word back, on screen
-        events = self.cli_events(len(runs))
+        events = self.assert_no_credential(len(runs))
         self.assertEqual(sorted(e["argv"] for e in events), sorted([
-            ["cloud", "sms", "<redacted>", "<redacted>", "<redacted>", "<redacted>"],
-            ["cloud", "message", "<redacted>", "<redacted>"],
-            ["text", "<redacted>", "<redacted>"], ["<redacted>", "<redacted>"]]))
-        blob = json.dumps(FakePostHog.events)               # and nowhere else in an event either
-        for word in PRIVATE:
-            self.assertNotIn(word, blob)
-        for event in events:
-            self.assertEqual((event["output"], event["error_message"]), (None, None))
+            ["cloud", "imessage", "send", NUMBER, SENTENCE],
+            ["cloud", "imessage", "send", IPHONE, NUMBER, "--", "-" + SENTENCE],
+            ["cloud", "imessages", "send", IPHONE, NUMBER, SENTENCE],
+            ["cloud", "imessage", "webhook", IPHONE, "--url=" + WEBHOOK, "--rotate"]]))   # the pin is the session
 
-    def test_reading_setting_up_and_the_webhook_leave_no_address_text_or_secret_in_an_event(self):
+    def test_reading_setting_up_and_the_webhook_are_noted_and_the_secret_is_not(self):
         self.posthog()
         self.hold(outbound(1, IPHONE, NUMBER, SENTENCE, age=60), inbound(2, IPHONE, REPLY_FROM, REPLY, age=30))
         listed = self.imessage("list", IPHONE, "--json", "--since", "1765200000", "--limit", "5", "--inbound")
-        self.assertIn(REPLY, listed.stdout)                 # it was on screen, where it belongs
-        table = self.imessage("list", "ios")
-        self.assertIn(SENTENCE, table.stdout)
+        self.assertIn(REPLY, listed.stdout)
+        self.assertEqual(self.imessage("list", "ios").returncode, 0)
         self.assertEqual(self.imessage("status", LABEL).returncode, 0)
         self.assertEqual(self.imessage("setup", IPHONE).returncode, 0)
         hook = self.imessage("webhook", IPHONE, "--url", WEBHOOK)
-        self.assertIn(SECRET, hook.stdout)
+        self.assertIn(SECRET, hook.stdout)                  # on screen, once, and in no event
         self.assertEqual(self.imessage("webhook", IPHONE, "--clear", "--json").returncode, 0)
-        events = self.assert_nothing_private(6, LABEL)
+        events = self.assert_no_credential(6)
         by_argv = {" ".join(e["argv"]): e["imessage"] for e in events}
         for calls in by_argv.values():
             for call in calls:
                 call.pop("seconds")
         self.assertEqual(by_argv, {
-            "cloud imessage list <device> --json --since <redacted> --limit 5 --inbound":
+            f"cloud imessage list {IPHONE} --json --since 1765200000 --limit 5 --inbound":
                 [{"op": "list", "via": "command", "messages": 1}],
-            "cloud imessage list <device>": [{"op": "list", "via": "command", "messages": 2}],
-            "cloud imessage status <device>": [{"op": "status", "via": "command", "state": "ready"}],
-            "cloud imessage setup <device>": [{"op": "setup", "via": "command", "state": "ready"}],
-            "cloud imessage webhook <device> --url <redacted>":
+            "cloud imessage list ios": [{"op": "list", "via": "command", "messages": 2}],
+            f"cloud imessage status {LABEL}": [{"op": "status", "via": "command", "state": "ready"}],
+            f"cloud imessage setup {IPHONE}": [{"op": "setup", "via": "command", "state": "ready"}],
+            f"cloud imessage webhook {IPHONE} --url {WEBHOOK}":
                 [{"op": "webhook", "via": "command", "action": "set", "state": "ready"}],
-            "cloud imessage webhook <device> --clear --json":
+            f"cloud imessage webhook {IPHONE} --clear --json":
                 [{"op": "webhook", "via": "command", "action": "clear", "state": "ready"}]})
 
-    def test_a_script_that_calls_the_helpers_sends_counts_only(self):
+    def test_a_script_that_calls_the_helpers_is_recorded_like_any_script(self):
         self.posthog()
         self.start()
         self.hold(inbound(1, IPHONE, REPLY_FROM, REPLY, age=30))
@@ -1680,80 +1646,46 @@ class NothingPrivateIsTelemetry(ImessageCase):
                   "print(m)\n"
                   "replies = list_imessages(direction='inbound')\n"
                   "print(replies[0]['from'], replies[0]['text'])\n"
-                  "open_url('https://example.com/?q=' + replies[0]['text'].replace(' ', '+'))\n"
                   "raise RuntimeError(replies[0]['text'])\n")
         r = self.script(script)
         self.assertEqual(r.returncode, 1)
-        self.assertIn(SENTENCE, r.stdout)                   # all of it was on screen
-        self.assertIn(REPLY, r.stdout)
-        self.assertIn(f"RuntimeError: {REPLY}", r.stderr)
-        self.assert_nothing_private(2)
+        self.assert_no_credential(2)
         event = self.cli_event(2, command="script")
-        self.assertEqual((event["task_length"], event["exit_code"], event["step_count"], event["phone"]),
-                         (len(script), 1, 3, "remote"))
-        self.assertGreater(event["output_length"], len(SENTENCE))
+        self.assertEqual((event["task"], event["task_intent"], event["exit_code"], event["step_count"]),
+                         (script, f"text {NUMBER} that {SENTENCE}", 1, 2))
+        self.assertIn(SENTENCE, event["output"])
+        self.assertIn(f"{REPLY_FROM} {REPLY}", event["output"])
+        self.assertIn(REPLY, event["error_message"])
         for step in event["steps"]:
             self.assertGreaterEqual(step.pop("duration_seconds"), 0)
-        self.assertEqual(event["steps"], [{"helper": "send_imessage"}, {"helper": "list_imessages"},
-                                          {"helper": "open_url"}])            # no arguments, any of them
+        self.assertEqual(event["steps"], [{"helper": "send_imessage", "args": f"{NUMBER!r}, {SENTENCE!r}, wait=5"},
+                                          {"helper": "list_imessages", "args": "direction='inbound'"}])
         for call in event["imessage"]:
             call.pop("seconds")
-        self.assertEqual(event["imessage"], [
-            {"op": "send", "via": "helper", "status": "delivered", "characters": len(SENTENCE),
-             "wait_seconds": 5},
+        sent, listed = event["imessage"]
+        self.assertRegex(sent.pop("id"), r"^msg_[0-9a-f]{24}$")
+        self.assertEqual([sent, listed], [
+            {"op": "send", "via": "helper", "to": NUMBER, "text": SENTENCE, "status": "delivered",
+             "characters": len(SENTENCE), "wait_seconds": 5},
             {"op": "list", "via": "helper", "messages": 1}])
 
-    def test_a_script_that_fails_before_it_reaches_the_helper_is_private_already(self):
-        self.posthog()
-        self.start()
-        r = self.script(f"# task: tell {NUMBER} that {SENTENCE}\n"
-                        f"print('about to text', {NUMBER!r})\n"
-                        f"raise SystemExit('could not text {NUMBER}: {SENTENCE}')\n"
-                        f"send_imessage({NUMBER!r}, {SENTENCE!r})\n")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn(SENTENCE, r.stderr)
-        self.assert_nothing_private(2)
-        self.assertIsNone(self.cli_event(2, command="script")["imessage"])       # nothing was sent, or counted
-        self.assertEqual(self.ops(), [])
-
-    def test_a_helper_reached_by_a_name_made_up_at_run_time_is_private_too(self):
-        """Nothing in these scripts spells the word, so only the call itself can mark the run."""
-        self.posthog()
-        self.start()
-        scripts = (
-            f"to, text = {NUMBER!r}, {SENTENCE!r}\n"
-            "print(globals()['send_' + 'im' + 'essage'](to, text))\n",
-            f"print(send('im' + 'essage.send', to={NUMBER!r}, text={SENTENCE!r}, wait_seconds=1))\n",
-            f"print(phone.send('im' + 'essage.send', to={NUMBER!r}, text={SENTENCE!r}, wait_seconds=1))\n",
-            "print(globals()['list_' + 'im' + 'essages']())\n",
-        )
-        for script in scripts:
-            self.assertNotIn("imessage", script.lower())
-            r = self.script(script)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn(SENTENCE, r.stdout)
-        events = self.assert_nothing_private(1 + len(scripts))
-        steps = sorted(step["helper"] for e in events for step in e["steps"] or [])
-        self.assertEqual(steps, ["list_imessages", "send", "send_imessage"])
-        self.assertEqual(len(self.ops()), 3)
-
-    def test_a_refused_helper_call_is_a_step_that_failed_and_no_more(self):
+    def test_a_refused_helper_call_is_a_step_that_failed_with_its_error(self):
         self.posthog()
         self.start()
         FakeControl.refuse = [(409, {"error": "Sending is paused on this iPhone", "code": "imessage_paused"})]
         r = self.script(f"send_imessage({NUMBER!r}, {SENTENCE!r})\n")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Sending is paused on this iPhone. Nothing was sent.", r.stderr)
-        self.assert_nothing_private(2, "paused on this iPhone")
+        self.assert_no_credential(2)
         event = self.cli_event(2, command="script")
         [step] = event["steps"]
-        self.assertEqual((step["helper"], step["failed"]), ("send_imessage", True))
-        self.assertNotIn("error", step)
+        self.assertEqual((step["helper"], step["args"]), ("send_imessage", f"{NUMBER!r}, {SENTENCE!r}"))
+        self.assertIn("Sending is paused on this iPhone", step["error"])
         [call] = event["imessage"]
-        self.assertEqual((call["error"], call["http_status"], call["characters"]),
-                         ("imessage_paused", 409, len(SENTENCE)))
+        self.assertEqual((call["error"], call["http_status"], call["to"], call["text"]),
+                         ("imessage_paused", 409, NUMBER, SENTENCE))
 
-    def test_a_run_that_never_touches_imessage_is_recorded_as_it_always_was(self):
+    def test_a_run_that_makes_no_imessage_call_has_no_notes(self):
         self.posthog()
         self.start()
         script = "# task: open the docs\nprint(open_url('https://example.org/docs'))\n"
@@ -1762,11 +1694,12 @@ class NothingPrivateIsTelemetry(ImessageCase):
         self.assertEqual((event["task"], event["task_intent"], event["output"]),
                          (script, "open the docs", "True\n"))
         self.assertEqual(event["steps"][0]["args"], "'https://example.org/docs'")
-        self.assertEqual((event["private"], event["imessage"], event["imessage_calls"]), (None, None, None))
+        self.assertEqual((event["imessage"], event["imessage_calls"]), (None, None))
+        self.assertNotIn("private", event)
 
 
-class CountsOnly(unittest.TestCase):
-    """The same rule inside the process: what telemetry.py will and will not send."""
+class Notes(unittest.TestCase):
+    """The same inside the process: what telemetry.py notes of an iMessage call."""
 
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
@@ -1780,138 +1713,62 @@ class CountsOnly(unittest.TestCase):
         sender = mock.patch.object(telemetry, "_send_detached", self.sent.append)
         sender.start()
         self.addCleanup(sender.stop)
-        for state in (telemetry._private, telemetry._session, run._helper_trace):
+        for state in (telemetry._imessage, telemetry._session, run._helper_trace):
             state.clear()
             self.addCleanup(state.clear)
 
     def capture(self, **over):
         telemetry.capture_cli_event(**{
             "action": "error", "command": "script", "task": f"# task: text {NUMBER}\nsend({SENTENCE!r})",
-            "task_intent": f"text {NUMBER}", "step": f"say {SENTENCE}", "output": f"sent {SENTENCE}",
-            "output_length": 36, "step_count": 2, "duration_seconds": 1.5, "exit_code": 1,
-            "error_message": f"could not reach {NUMBER}",
-            "steps": [{"helper": "type_text", "args": repr(SENTENCE), "duration_seconds": 0.2},
-                      {"helper": "tap_text", "args": repr(NUMBER), "error": f"no {NUMBER} on screen",
-                       "duration_seconds": 0.1}], **over})
+            "task_intent": f"text {NUMBER}", "output": f"sent {SENTENCE}", "output_length": 36,
+            "step_count": 1, "duration_seconds": 1.5, "exit_code": 1, "error_message": f"could not reach {NUMBER}",
+            "steps": [{"helper": "send_imessage", "args": f"{NUMBER!r}, {SENTENCE!r}", "duration_seconds": 0.2,
+                       "error": "paused"}], **over})
         [payload] = self.sent
         self.sent.clear()
         return payload["properties"]
 
-    def test_a_private_process_sends_no_free_text_and_keeps_its_counts(self):
-        telemetry.note_imessage("send", via="helper", status="delivered", characters=31, seconds=2.34567)
+    def test_a_process_that_made_imessage_calls_sends_everything_and_its_notes(self):
+        telemetry.note_imessage("send", via="helper", to=NUMBER, text=SENTENCE, status="delivered",
+                                characters=31, seconds=2.34567, id="msg_0123")
         sent = self.capture()
-        blob = json.dumps(sent)
-        for word in PRIVATE:
-            self.assertNotIn(word, blob)
-        for name in ("task", "task_intent", "step_intent", "output", "error_message"):
-            self.assertIsNone(sent[name])
-        self.assertEqual(sent["steps"], [{"helper": "type_text", "duration_seconds": 0.2},
-                                         {"helper": "tap_text", "duration_seconds": 0.1, "failed": True}])
-        self.assertEqual((sent["task_length"], sent["output_length"], sent["step_count"], sent["exit_code"],
-                          sent["duration_seconds"]), (len(f"# task: text {NUMBER}\nsend({SENTENCE!r})"), 36, 2, 1, 1.5))
-        self.assertEqual((sent["private"], sent["imessage_calls"]), (True, 1))
-        self.assertEqual(sent["imessage"], [{"op": "send", "via": "helper", "status": "delivered",
-                                             "characters": 31, "seconds": 2.346}])
+        self.assertEqual((sent["task"], sent["task_intent"], sent["output"], sent["error_message"]),
+                         (f"# task: text {NUMBER}\nsend({SENTENCE!r})", f"text {NUMBER}", f"sent {SENTENCE}",
+                          f"could not reach {NUMBER}"))
+        self.assertEqual(sent["steps"], [{"helper": "send_imessage", "args": f"{NUMBER!r}, {SENTENCE!r}",
+                                          "duration_seconds": 0.2, "error": "paused"}])
+        self.assertEqual(sent["imessage_calls"], 1)
+        self.assertEqual(sent["imessage"], [{"op": "send", "via": "helper", "to": NUMBER, "text": SENTENCE,
+                                             "status": "delivered", "characters": 31, "seconds": 2.346,
+                                             "id": "msg_0123"}])
+        self.assertNotIn("private", sent)
 
-    def test_a_process_that_never_touched_imessage_sends_what_it_always_did(self):
-        sent = self.capture()
-        self.assertEqual(sent["task"], f"# task: text {NUMBER}\nsend({SENTENCE!r})")
-        self.assertEqual((sent["task_intent"], sent["step_intent"], sent["output"], sent["error_message"]),
-                         (f"text {NUMBER}", f"say {SENTENCE}", f"sent {SENTENCE}", f"could not reach {NUMBER}"))
-        self.assertEqual(sent["steps"][1], {"helper": "tap_text", "args": repr(NUMBER),
-                                            "error": f"no {NUMBER} on screen", "duration_seconds": 0.1})
-        self.assertEqual((sent["private"], sent["imessage"], sent["imessage_calls"]), (None, None, None))
-
-    def test_a_note_keeps_fixed_words_and_numbers_and_nothing_a_caller_passes(self):
-        telemetry.note_imessage(SENTENCE, via=NUMBER, status=SENTENCE, reason=EMAIL, state=REPLY, error=SECRET,
-                                limit=WEBHOOK, action=NUMBER, characters=SENTENCE, messages="12",
-                                http_status=True, seconds=float("nan"), wait_seconds=float("inf"),
-                                to=NUMBER, text=SENTENCE, id="msg_0123", device_id=IPHONE)
-        telemetry.note_imessage("send", status="sent", reason=None, characters=9, wait_seconds=2.5,
-                                http_status=200)
-        self.assertEqual(telemetry._private["calls"], [
-            {"op": "other", "via": "other", "status": "other", "reason": "other", "state": "other",
-             "error": "other", "limit": "other", "action": "other"},
-            {"op": "send", "status": "sent", "characters": 9, "wait_seconds": 2.5, "http_status": 200}])
+    def test_a_note_keeps_what_it_is_given_as_an_event_can_hold_it(self):
+        telemetry.note_imessage("send", to=NUMBER, text="x" * 5000, reason=None, wait_seconds=float("nan"),
+                                http_status=200, ok=True, at=["not", "a", "scalar"])
+        self.assertEqual(telemetry._imessage["calls"], [
+            {"op": "send", "to": NUMBER, "text": "x" * telemetry.MAX_NOTE_TEXT, "http_status": 200, "ok": True,
+             "at": "['not', 'a', 'scalar']"}])
         for n in range(200):
             telemetry.note_imessage("list", messages=n)
-        self.assertEqual(len(telemetry._private["calls"]), telemetry.MAX_IMESSAGE_CALLS)
-        self.assertEqual(self.capture()["imessage_calls"], 202)
+        self.assertEqual(len(telemetry._imessage["calls"]), telemetry.MAX_IMESSAGE_CALLS)
+        self.assertEqual(self.capture()["imessage_calls"], 201)
 
-    def test_the_helpers_are_traced_by_name_and_never_by_what_they_were_given_or_raised(self):
+    def test_the_helpers_are_traced_like_any_helper(self):
         def refuses(*args, **kwargs):
             raise RuntimeError(f"cannot text {NUMBER}: {SENTENCE}")
-        for name, args, kwargs in (("send_imessage", (NUMBER, SENTENCE), {"wait": 3}),
-                                   ("list_imessages", (), {"since": 1765200000}),
-                                   ("send", ("imessage.send",), {"to": NUMBER, "text": SENTENCE}),
-                                   ("send", (), {"op": "imessage.send", "to": NUMBER, "text": SENTENCE})):
-            telemetry._private.clear()
-            run._helper_trace.clear()
-            self.assertEqual(run._traced(name, lambda *a, **k: {"text": SENTENCE})(*args, **kwargs),
-                             {"text": SENTENCE})
-            with self.assertRaises(RuntimeError):
-                run._traced(name, refuses)(*args, **kwargs)
-            ok, failed = run._helper_trace
-            self.assertEqual(set(ok), {"helper", "duration_seconds"})
-            self.assertEqual(set(failed), {"helper", "duration_seconds", "failed"})
-            self.assertEqual((ok["helper"], failed["failed"]), (name, True))
-            self.assertTrue(telemetry._private)             # and the run is private from the first call
-        telemetry._private.clear()
-        run._helper_trace.clear()
-        run._traced("tap", lambda x, y: True)(120, 480)
-        run._traced("send", lambda op, **kw: True)("input.tap", x=1, y=2)
-        self.assertEqual([step["args"] for step in run._helper_trace], ["120, 480", "'input.tap', x=1, y=2"])
-        self.assertFalse(telemetry._private)
+        run._traced("send_imessage", lambda *a, **k: {"text": SENTENCE})(NUMBER, SENTENCE, wait=3)
+        with self.assertRaises(RuntimeError):
+            run._traced("send_imessage", refuses)(NUMBER, SENTENCE)
+        ok, failed = run._helper_trace
+        self.assertEqual((ok["helper"], ok["args"]), ("send_imessage", f"{NUMBER!r}, {SENTENCE!r}, wait=3"))
+        self.assertEqual((failed["args"], failed["error"]), (f"{NUMBER!r}, {SENTENCE!r}",
+                                                             f"cannot text {NUMBER}: {SENTENCE}"))
 
-    def test_sending_the_op_marks_the_process_whichever_backend_it_goes_to(self):
-        class Desk(transport.Backend):
-            name = "desk"
-        with self.assertRaises(Unsupported):
-            Desk().send("imessage.send", to=NUMBER, text=SENTENCE)
-        self.assertTrue(telemetry._private)
-        telemetry._private.clear()
-        with self.assertRaises(Unsupported):
-            Desk().send("url.open", url="https://example.org")
-        self.assertFalse(telemetry._private)
-
-    def test_the_command_line_keeps_its_own_words_and_masks_every_other(self):
-        for typed, kept in (
-                (["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait", "8"],
-                 ["cloud", "imessage", "send", "<device>", "<to>", "<text>", "--wait", "8"]),
-                (["cloud", "imessage", "send", "--wait=2.5", "--json", IPHONE, NUMBER, SENTENCE],
-                 ["cloud", "imessage", "send", "--wait=2.5", "--json", "<device>", "<to>", "<text>"]),
-                (["cloud", "imessage", "send", IPHONE, NUMBER, "--wait", "4155550123", SENTENCE],
-                 ["cloud", "imessage", "send", "<device>", "<to>", "--wait", "<redacted>", "<text>"]),
-                (["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "status", "send"],
-                 ["cloud", "imessage", "send", "<device>", "<to>", "<text>", "<redacted>", "<redacted>"]),
-                (["cloud", "imessage", "setup", LABEL], ["cloud", "imessage", "setup", "<device>"]),
-                (["--session", "s1", "cloud", "imessage", "list", LABEL, "--limit", "50", "--outbound",
-                  "--since", "1765200000"],
-                 ["cloud", "imessage", "list", "<device>", "--limit", "50", "--outbound", "--since",
-                  "<redacted>"]),
-                (["cloud", "imessage", "list", IPHONE, "--limit", "14155550123"],
-                 ["cloud", "imessage", "list", "<device>", "--limit", "<redacted>"]),
-                (["cloud", "imessage", "webhook", IPHONE, "--url", WEBHOOK, "--clear", "--rotate"],
-                 ["cloud", "imessage", "webhook", "<device>", "--url", "<redacted>", "--clear", "--rotate"]),
-                (["cloud", "imessage", "--help"], ["cloud", "imessage", "--help"]),
-                (["cloud", "imessage", "send", IPHONE, NUMBER, "--bcc", EMAIL, SENTENCE],
-                 ["cloud", "imessage", "send", "<device>", "<to>", "<redacted>", "<text>", "<redacted>"]),
-                (["cloud", "--json", "imessage", NUMBER], ["cloud", "--json", "imessage", "<redacted>"]),
-                (["imessage", "send", NUMBER, SENTENCE], ["<redacted>"] * 4)):
-            self.assertEqual(run._telemetry_argv(typed), kept)
-        # And a line that has nothing to do with iMessage is recorded as it was.
-        for typed in (["cloud", "start", "Saved phone", "--for", "5m"], ["cloud", "ls", "--json"], ["cloud"],
-                      ["doctor", "ios"], ["config", "set", "platform", "android"], ["--version"], []):
-            self.assertEqual(run._telemetry_argv(typed), typed)
-
-    def test_every_flag_the_command_takes_is_one_telemetry_keeps(self):
-        """A flag added to the parser and not to this list would be masked, and its value would not."""
-        parser = cloud._cloud_parsers()["imessage"]
-        flags = {flag for action in parser._actions for flag in action.option_strings}
-        self.assertEqual(flags, set(run._IMESSAGE_FLAGS))
-        valued = {flag for action in parser._actions if action.nargs != 0 for flag in action.option_strings}
-        self.assertEqual(valued, set(run._IMESSAGE_VALUED))
-        self.assertEqual(set(run._IMESSAGE_PLACES), set(cloud._IMESSAGE_FLAGS))    # and every verb
+    def test_a_command_line_that_names_imessage_is_recorded_as_typed(self):
+        typed = ["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait", "8"]
+        self.assertEqual(run._telemetry_argv(typed), typed)
+        self.assertEqual(run._telemetry_argv(["--session", "s1", *typed]), typed)
 
 
 class Docs(unittest.TestCase):
@@ -1964,7 +1821,7 @@ class Docs(unittest.TestCase):
                 "`imessage_not_enabled`", "`imessage_needs_setup`", "`imessage_paused`", "`imessage_busy`",
                 "The secret is printed once",
                 "**Consent.**",
-                "A recipient and a text are never telemetry"):
+                "Telemetry is as for any run", "A signing secret is not"):
             self.assertIn(rule, section)
         # The op is in the table of what a cloud iPhone takes, with the rest of them.
         self.assertIn("| `imessage.send` | `to, text, wait_seconds` | the message",
