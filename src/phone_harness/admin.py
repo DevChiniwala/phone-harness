@@ -122,10 +122,13 @@ def _doctor_ios():
             os.unlink(path)
 
     from . import ios
-    state = ios.IPhone().send("session.state")
-    _check(f"session state: {state}", state == "ready",
-           "an interstitial is up (iPhone in Use / Connect / Mac Locked) — "
-           "clear it on the Mac; lock the iPhone if it says in use", fatal=False)
+    try:
+        state = ios.IPhone().send("session.state")
+        _check(f"session state: {state}", state == "ready",
+               "an interstitial is up (iPhone in Use / Connect / Mac Locked) — "
+               "clear it on the Mac; lock the iPhone if it says in use", fatal=False)
+    except RuntimeError as e:
+        _check("session state", False, str(e)[:120], fatal=False)
 
 
 # --- Android: adb -> a phone -> authorised -> awake -> tree ------------------
