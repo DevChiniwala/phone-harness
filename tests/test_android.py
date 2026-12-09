@@ -257,5 +257,19 @@ class ResolvePrimary(unittest.TestCase):
         self.assertNotIn("no-adb", str(cm.exception))
 
 
+class StderrDecoding(unittest.TestCase):
+    """_run() must decode stderr in error messages regardless of binary flag (#219)."""
+
+    def test_error_message_is_a_decoded_string_not_bytes(self):
+        raw_stderr = b"error: device unauthorized\n"
+        result = unittest.mock.Mock(returncode=1, stderr=raw_stderr, stdout=b"")
+        with unittest.mock.patch.object(android_mod.subprocess, "run", return_value=result):
+            with self.assertRaises(RuntimeError) as cm:
+                android_mod._run("shell", "whoami")
+            msg = str(cm.exception)
+            self.assertNotIn("b'", msg)
+            self.assertIn("device unauthorized", msg)
+
+
 if __name__ == "__main__":
     unittest.main()
