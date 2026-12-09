@@ -257,5 +257,68 @@ class ResolvePrimary(unittest.TestCase):
         self.assertNotIn("no-adb", str(cm.exception))
 
 
+class ScreenStatus(unittest.TestCase):
+    """_screen_status fallback when isKeyguardShowing is absent (#129)."""
+
+    def _phone_with_sh(self, responses):
+        """An Android whose _sh returns from a dict keyed by command prefix."""
+        phone = Android.__new__(Android)
+        phone._resolved = True
+        phone._bounds = {"x": 0, "y": 0, "w": 720, "h": 1280, "id": "fake"}
+        phone._gate_at = 0.0
+        phone._motionevents = None
+        phone._tree_busy_until = 0.0
+
+        def fake_sh(cmd, timeout=60):
+            for prefix, result in responses.items():
+                if cmd.startswith(prefix):
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+            return ""
+
+        phone._sh = fake_sh
+        return phone
+
+    def test_normal_device_reads_keyguard(self):
+        phone = self._phone_with_sh({
+            "dumpsys power": "mWakefulness=Awake",
+            "dumpsys window | grep": "isKeyguardShowing=false",
+        })
+        awake, locked = phone._screen_status()
+        self.assertTrue(awake)
+        self.assertFalse(locked)
+
+    def test_emui_falls_back_to_window_policy(self):
+        phone = self._phone_with_sh({
+            "dumpsys power": "mWakefulness=Awake",
+            "dumpsys window | grep": RuntimeError("grep found nothing"),
+            "dumpsys window policy": "showing=false\nmIsShowing=false",
+        })
+        awake, locked = phone._screen_status()
+        self.assertTrue(awake)
+        self.assertFalse(locked)
+
+    def test_emui_locked_via_policy(self):
+        phone = self._phone_with_sh({
+            "dumpsys power": "mWakefulness=Awake",
+            "dumpsys window | grep": RuntimeError("grep found nothing"),
+            "dumpsys window policy": "showing=true\nmIsShowing=true",
+        })
+        awake, locked = phone._screen_status()
+        self.assertTrue(awake)
+        self.assertTrue(locked)
+
+    def test_both_fallbacks_fail_assumes_unlocked(self):
+        phone = self._phone_with_sh({
+            "dumpsys power": "mWakefulness=Awake",
+            "dumpsys window | grep": RuntimeError("no match"),
+            "dumpsys window policy": RuntimeError("no such service"),
+        })
+        awake, locked = phone._screen_status()
+        self.assertTrue(awake)
+        self.assertFalse(locked)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -319,8 +319,18 @@ class Android(Backend):
         """(awake, locked) from two dumpsys reads, ~0.2s. adb happily taps a
         lock screen and dumps its PIN pad; nothing errors — so we ask."""
         awake = "Awake" in self._sh("dumpsys power | grep -m1 mWakefulness=")
-        locked = "isKeyguardShowing=true" in self._sh(
-            "dumpsys window | grep -m1 isKeyguardShowing")
+        try:
+            out = self._sh("dumpsys window | grep -m1 isKeyguardShowing")
+            locked = "isKeyguardShowing=true" in out
+        except RuntimeError:
+            # EMUI / MIUI / older Android: isKeyguardShowing absent.
+            # Fall back to dumpsys window policy, which reports the same
+            # state under different field names.
+            try:
+                out = self._sh("dumpsys window policy")
+                locked = "mIsShowing=true" in out or "showing=true" in out
+            except RuntimeError:
+                locked = False
         return awake, locked
 
     def _gate(self):
