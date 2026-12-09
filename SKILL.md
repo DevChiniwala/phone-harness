@@ -479,10 +479,11 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   could not start the shortcut; nothing was sent), `setup_incomplete` (the
   phone stopped to ask a question before it took the message; nothing was
   sent and nothing will be: a person answers it on the phone's screen, then
-  send again), `phone_needs_update` (the phone's host software is too old).
-  A reason that is not listed is a failure too. Five failed sends in a row,
-  of any reason, pause the phone, and sends then answer `imessage_paused`:
-  stop and tell the user.
+  send again), `phone_needs_update` (the phone's host software is too old),
+  `unreadable` (Phone Harness could not read the message back to hand it to
+  the phone; nothing was sent: send it again). A reason that is not listed
+  is a failure too. Five failed sends in a row, of any reason, pause the
+  phone, and sends then answer `imessage_paused`: stop and tell the user.
 - **A send takes the phone's screen.** A waited send takes the phone's screen
   for a few seconds and leaves it on the Home Screen, so do not drive that
   phone until the send returns, and read the screen again afterwards. `--wait`

@@ -533,6 +533,8 @@ class Send(ImessageCase):
                 ("failed", "shortcut_failed", 1, "failed: the phone's host could not start the shortcut, so "
                                                  "nothing was sent (shortcut_failed)."),
                 ("failed", "phone_needs_update", 1, "failed: the phone's host software is too old"),
+                ("failed", "unreadable", 1, "failed: Phone Harness could not read the message back to hand it "
+                                            "to the phone, so nothing was sent (unreadable)."),
                 ("failed", "a_reason_from_later", 1, "failed: it did not go (a_reason_from_later)."),
                 ("failed", None, 1, "failed: it did not go."),
                 ("unknown", None, 1, "unknown: the phone took the message and nothing more could be "

@@ -91,6 +91,8 @@ REASONS = {
     "setup_incomplete": ("the phone stopped to ask a question before it took the message, so nothing "
                          "was sent and nothing will be"),
     "phone_needs_update": "the phone's host software is too old",
+    "unreadable": ("Phone Harness could not read the message back to hand it to the phone, so nothing "
+                   "was sent"),
 }
 # What to do about one, where there is something to do.
 REMEDIES = {

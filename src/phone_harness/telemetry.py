@@ -243,7 +243,7 @@ _IMESSAGE_WORDS = {
     "action": ("set", "clear", "rotate"),           # what `cloud imessage webhook` changed
     "status": ("delivered", "sent", "failed", "unknown", "queued", "sending"),
     "reason": ("not_imessage", "not_delivered", "phone_did_not_respond", "shortcut_failed",
-               "setup_incomplete", "phone_needs_update"),
+               "setup_incomplete", "phone_needs_update", "unreadable"),
     "state": ("ready", "not_enabled", "needs_setup", "paused", "unavailable"),
     "limit": ("sends_per_day", "sends_per_recipient_per_minute", "new_contacts_per_day",
               "new_contacts_per_hour"),
