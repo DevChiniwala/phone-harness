@@ -210,6 +210,9 @@ def tap_text(query, index=0, exact=False):
     if not hits:
         visible = [o["text"] for o in screen()][:30]
         raise RuntimeError(f"no visible text matches {query!r}; saw: {visible}")
+    if index >= len(hits) or index < -len(hits):
+        raise RuntimeError(
+            f"{len(hits)} match(es) for {query!r}, but index={index} is out of range")
     hit = hits[index]
     tap(hit["x"], hit["y"])
     return hit
@@ -257,6 +260,9 @@ def tap_ui(query, index=0, exact=False, clickable_only=False):
         visible = [n["text"] or n["desc"] or n["id"]
                    for n in nodes if n["text"] or n["desc"] or n["id"]][:30]
         raise RuntimeError(f"no element matches {query!r}; saw: {visible}")
+    if index >= len(hits) or index < -len(hits):
+        raise RuntimeError(
+            f"{len(hits)} match(es) for {query!r}, but index={index} is out of range")
     return tap_node(hits[index])
 
 
